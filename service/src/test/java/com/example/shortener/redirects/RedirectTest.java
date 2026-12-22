@@ -76,7 +76,7 @@ class RedirectTest extends IntegrationTest {
     }
 
     @Test
-    @DisplayName("FR-37 seam: only a GET that redirects reports a click; HEAD has the same headers")
+    @DisplayName("FR-37: only a GET that redirects reports a click; HEAD has the same headers")
     void reportsClicks() {
         String url = uniqueUrl();
         String code = newLink(ALICE, url);

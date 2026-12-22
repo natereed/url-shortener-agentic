@@ -2,10 +2,12 @@ package com.example.shortener;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.net.http.HttpResponse;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -25,11 +27,12 @@ import org.junit.jupiter.api.Test;
 class LoadTest extends IntegrationTest {
 
     private static final int LINKS = 1_000_000;
+    private static final int CLICKS = 1_000_000;
     private static boolean linksAdded;
 
     /** Uses its own connection, because the service's query timeout is too short for this. */
     @BeforeEach
-    void addLinks() throws SQLException {
+    void addData() throws SQLException {
         if (linksAdded) {
             return;
         }
@@ -44,16 +47,30 @@ class LoadTest extends IntegrationTest {
                     ON CONFLICT DO NOTHING
                     """.formatted(LINKS));
             statement.execute("ANALYZE links");
+            // One link with a million clicks in the last 29 days, by 300,000 visitors from 1,000 hosts and none.
+            statement.execute("""
+                    INSERT INTO click_events (link_id, clicked_at, referrer_host, visitor_hash)
+                    SELECT (SELECT id FROM links WHERE code = 'load-1'), now() - random() * interval '29 days',
+                           CASE WHEN n %% 4 > 0 THEN 'host-' || n %% 1000 || '.example' END,
+                           hashint8extended(n %% 300000, 0)
+                    FROM generate_series(1, %d) n
+                    """.formatted(CLICKS));
+            statement.execute("VACUUM ANALYZE click_events");
         }
         linksAdded = true;
     }
 
     @Test
-    @DisplayName("NFR-20: 500 redirects per second with p95 of 50 ms and p99 of 100 ms, over one million links")
+    @DisplayName("NFR-20, NFR-23: 500 redirects per second with p95 of 50 ms and p99 of 100 ms, and clicks stored in 5 s")
     void redirects() throws Exception {
         IntConsumer redirect = i -> assertThat(get("/load-" + (1 + i * 7919L % LINKS)).statusCode()).isEqualTo(302);
         run(500, 2, redirect);
         List<Double> millis = run(500, 15, redirect);
+        Instant end = Instant.now();
+        while (clickCount() < CLICKS + 17 * 500 && Instant.now().isBefore(end.plusSeconds(5))) {
+            Thread.sleep(50);
+        }
+        assertThat(clickCount()).isEqualTo(CLICKS + 17 * 500);
         assertThat(percentile(millis, 95)).isLessThanOrEqualTo(50);
         assertThat(percentile(millis, 99)).isLessThanOrEqualTo(100);
     }
@@ -70,6 +87,22 @@ class LoadTest extends IntegrationTest {
         };
         run(50, 2, request);
         assertThat(percentile(run(50, 10, request), 95)).isLessThanOrEqualTo(200);
+    }
+
+    private long clickCount() {
+        return jdbc.sql("SELECT count(*) FROM click_events").query(Long.class).single();
+    }
+
+    @Test
+    @DisplayName("NFR-22: statistics over one million clicks with p95 of 1 second")
+    void statistics() throws Exception {
+        IntConsumer request = i -> {
+            HttpResponse<String> response = stats(ALICE, "load-1", "");
+            assertThat(response.statusCode()).isEqualTo(200);
+            assertThat(json(response).get("totalClicks").intValue()).isGreaterThanOrEqualTo(CLICKS);
+        };
+        run(1, 2, request);
+        assertThat(percentile(run(1, 20, request), 95)).isLessThanOrEqualTo(1_000);
     }
 
     /** Sends at a fixed rate, whether or not earlier requests have finished, and returns latencies in milliseconds. */

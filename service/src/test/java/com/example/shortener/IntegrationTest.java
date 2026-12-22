@@ -13,17 +13,21 @@ import java.net.http.HttpResponse;
 import java.net.http.HttpResponse.BodyHandlers;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.locks.LockSupport;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.SpringBootTest.WebEnvironment;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Import;
+import org.springframework.context.annotation.Primary;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
@@ -74,19 +78,21 @@ public abstract class IntegrationTest {
         registry.add("shortener.database.password", POSTGRES::getPassword);
     }
 
-    /** Stands in for the analytics stage's recorder, which proves that the seam works. */
+    /** Keeps the clicks that redirects report, then passes them on to the real recorder. */
     @TestConfiguration(proxyBeanMethods = false)
     public static class Recorder {
         public final List<Click> clicks = new CopyOnWriteArrayList<>();
         public volatile boolean failing;
 
         @Bean
-        ClickRecorder testClickRecorder() {
+        @Primary
+        ClickRecorder testClickRecorder(@Qualifier("queueingClickRecorder") ClickRecorder real) {
             return click -> {
                 if (failing) {
                     throw new IllegalStateException("recorder failure for " + click.userAgent());
                 }
                 clicks.add(click);
+                real.record(click);
             };
         }
     }
@@ -146,6 +152,26 @@ public abstract class IntegrationTest {
     protected void expire(String code) {
         jdbc.sql("UPDATE links SET expires_at = now() - interval '1 second' WHERE code = :code")
                 .param("code", code).update();
+    }
+
+    protected HttpResponse<String> stats(String key, String code, String query) {
+        return call("GET", "/api/v1/links/" + code + "/stats" + query, key, null);
+    }
+
+    /** Waits until the writer has stored this many clicks of a link. */
+    protected void awaitClicks(String code, long expected) {
+        Instant deadline = Instant.now().plusSeconds(15);
+        while (storedClicks(code) < expected && Instant.now().isBefore(deadline)) {
+            LockSupport.parkNanos(Duration.ofMillis(20).toNanos());
+        }
+        if (storedClicks(code) != expected) {
+            throw new AssertionError("Expected " + expected + " clicks but found " + storedClicks(code));
+        }
+    }
+
+    protected long storedClicks(String code) {
+        return jdbc.sql("SELECT count(*) FROM click_events c JOIN links l ON l.id = c.link_id WHERE l.code = :code")
+                .param("code", code).query(Long.class).single();
     }
 
     protected long linkCount() {

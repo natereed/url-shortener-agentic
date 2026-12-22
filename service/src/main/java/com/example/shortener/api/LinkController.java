@@ -132,8 +132,8 @@ class LinkController {
 
     @DeleteMapping("/{code}")
     @Operation(operationId = "deleteLink", summary = "Delete a link", description = """
-            Soft-deletes the link. Its short URL then returns 410, its code is never reused, and its details stay \
-            available to the owner.
+            Soft-deletes the link. Its short URL then returns 410, its code is never reused, and its details and \
+            statistics stay available to the owner.
 
             Deleting a link that is already deleted also returns 204 and keeps the original deletion time.""")
     @ApiResponse(responseCode = "204", description = "The link is deleted. The response has no body.",

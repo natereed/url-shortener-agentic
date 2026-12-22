@@ -20,6 +20,8 @@ public record ShortenerProperties(
         DataSize requestBodyLimit,
         List<String> trustedProxies,
         Create create,
+        Clicks clicks,
+        Stats stats,
         RateLimit rateLimit,
         Database database) {
 
@@ -35,13 +37,36 @@ public record ShortenerProperties(
         positive(idempotencyRetention, "idempotency-retention");
         require(requestBodyLimit != null && requestBodyLimit.toBytes() > 0, "request-body-limit must be positive");
         trustedProxies = trustedProxies == null ? List.of() : List.copyOf(trustedProxies);
-        require(create != null && rateLimit != null && database != null, "shortener configuration is incomplete");
+        require(create != null && clicks != null && stats != null && rateLimit != null && database != null, "shortener configuration is incomplete");
     }
 
     public record Create(Duration transactionTimeout, int maxConcurrent) {
         public Create {
             wholeSeconds(transactionTimeout, "create.transaction-timeout");
             require(maxConcurrent > 0, "create.max-concurrent must be positive");
+        }
+    }
+
+    /** @param drainLimit how long shutdown waits for queued clicks to be written */
+    public record Clicks(int queueCapacity, int batchSize, Duration flushInterval, int insertAttempts,
+            Duration retryDelay, Duration drainLimit) {
+        public Clicks {
+            require(queueCapacity > 0, "clicks.queue-capacity must be positive");
+            require(batchSize > 0 && batchSize <= queueCapacity,
+                    "clicks.batch-size must be positive and at most clicks.queue-capacity");
+            positive(flushInterval, "clicks.flush-interval");
+            require(insertAttempts > 0, "clicks.insert-attempts must be positive");
+            positive(retryDelay, "clicks.retry-delay");
+            positive(drainLimit, "clicks.drain-limit");
+        }
+    }
+
+    /** @param queryTimeout the limit for all the queries of one request together */
+    public record Stats(int maxConcurrent, int maxConcurrentPerKey, Duration permitTimeout, Duration queryTimeout) {
+        public Stats {
+            require(maxConcurrent > 0 && maxConcurrentPerKey > 0, "stats concurrency limits must be positive");
+            positive(permitTimeout, "stats.permit-timeout");
+            wholeSeconds(queryTimeout, "stats.query-timeout");
         }
     }
 

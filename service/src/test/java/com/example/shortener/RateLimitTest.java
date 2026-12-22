@@ -39,9 +39,10 @@ class RateLimitTest extends IntegrationTest {
         assertLimited(create(ALICE, "{}"));
         assertLimited(call("GET", "/api/v1/links/no-such-code", ALICE, null));
         assertLimited(call("DELETE", "/api/v1/links/no-such-code", ALICE, null));
+        assertLimited(stats(ALICE, "no-such-code", ""));
         assertThat(create(BOB, "{}").statusCode()).isEqualTo(400);
         assertThat(get("/actuator/prometheus").body())
-                .contains("shortener_rate_limited_total{limiter=\"api_key\"} 3.0");
+                .contains("shortener_rate_limited_total{limiter=\"api_key\"} 4.0");
     }
 
     @Test

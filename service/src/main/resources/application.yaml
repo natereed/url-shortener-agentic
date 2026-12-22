@@ -16,6 +16,23 @@ shortener:
     transaction-timeout: ${SHORTENER_CREATE_TRANSACTION_TIMEOUT:5s}
     # Keeps creates that wait on one lock from using the connections redirects need.
     max-concurrent: ${SHORTENER_CREATE_MAX_CONCURRENT:10}
+  clicks:
+    # A full queue drops new clicks. The rest are written every flush interval, or
+    # sooner if a full batch is waiting.
+    queue-capacity: ${SHORTENER_CLICK_QUEUE_CAPACITY:10000}
+    batch-size: ${SHORTENER_CLICK_BATCH_SIZE:500}
+    flush-interval: ${SHORTENER_CLICK_FLUSH_INTERVAL:1s}
+    insert-attempts: ${SHORTENER_CLICK_INSERT_ATTEMPTS:3}
+    # Doubles after each failed attempt.
+    retry-delay: ${SHORTENER_CLICK_RETRY_DELAY:500ms}
+    # The container's stop grace period must cover this and the web server's shutdown.
+    drain-limit: ${SHORTENER_CLICK_DRAIN_LIMIT:30s}
+  stats:
+    # Keeps statistics from using the connections redirects need.
+    max-concurrent: ${SHORTENER_STATS_MAX_CONCURRENT:4}
+    max-concurrent-per-key: ${SHORTENER_STATS_MAX_CONCURRENT_PER_KEY:2}
+    permit-timeout: ${SHORTENER_STATS_PERMIT_TIMEOUT:1s}
+    query-timeout: ${SHORTENER_STATS_QUERY_TIMEOUT:5s}
   rate-limit:
     api-key-per-minute: ${SHORTENER_API_KEY_LIMIT:100}
     redirect-per-minute: ${SHORTENER_REDIRECT_LIMIT:300}
