@@ -51,9 +51,36 @@ Client and server shared one machine, so these figures are indicative only.
 | NFR-21 creates and details at 50/s | p95 200 ms | p95 17.2 ms (after a 2 s warm-up, whose p95 was 324.9 ms) |
 | NFR-22 statistics over one million clicks | p95 1 s | p95 665 ms (20 requests) |
 
+## Container image and Compose (NFR-29)
+
+Added after the testing stage, because the release review found no evidence for NFR-29. Claude Code ran this check on
+2026-12-22, on a clean clone of commit `ca23a3c`, with Docker 29.10.2 on macOS. The image was built with
+`docker compose build --no-cache` and started with `docker compose up -d`. No other manual step was needed.
+
+| Check | Result |
+|---|---|
+| Image build | Succeeded |
+| `/actuator/health/readiness` | 200, about 7 s after start |
+| Migrations V1 to V4 | All applied successfully |
+| `/actuator/health` | 200 |
+| Create a link with an alias | 201 |
+| Follow it | 302 to the long URL |
+| Details and statistics | 200 and 200; the click was counted |
+| `docker compose stop` straight after 40 more clicks | Stopped in 1 s with exit code 143 (SIGTERM), not killed; all 41 clicks were in the database |
+| Start again and follow the link | 302 |
+| Delete the link, then follow it | 204, then 410 |
+| Log | No errors. The only warning is springdoc's notice that `/v3/api-docs` is enabled |
+
+## Known deviation from the contract
+
+- **Encoded slashes:** a path with an encoded slash, such as `/a%2Fb` or `/a%252Fb`, gets 400 `malformed-request`. The
+  contract gives 404 for malformed codes. The security configuration blocks these paths on purpose, as protection
+  against path tricks. Observed on the running container on 2026-12-22. Not fixed.
+
 ## Not covered
 
-- **NFR-29:** `docker compose up` and the Docker image were not run. A test only checks that development values stay in `compose.yaml`.
+- **NFR-29:** no automated test runs `docker compose up` or the Docker image. They were checked by hand; see
+  "Container image and Compose".
 - **M-46:** tests show that a host name in `X-Forwarded-For` is never used as the client address. They do not observe DNS traffic.
 - **M-9:** the test watches one local listener. It does not monitor all outgoing connections.
 - **Residual risks R-1 to R-11** in the threat model are accepted risks, not tested behaviour.
