@@ -19,11 +19,8 @@ import tools.jackson.databind.JsonNode;
 /** Exports the generated OpenAPI document to target/openapi.json and compares it with the agreed contract. */
 class OpenApiExportTest extends IntegrationTest {
 
-    /** Remove when the analytics stage adds the statistics endpoint. */
-    private static final Set<String> NOT_YET_IMPLEMENTED = Set.of("getLinkStats");
-
     @Test
-    @DisplayName("FR-56, NFR-32: the document covers every implemented operation in the contract")
+    @DisplayName("FR-56, NFR-32: the document covers every operation in the contract")
     void exportsAndMatchesContract() throws Exception {
         HttpResponse<String> response = get("/v3/api-docs", "Host", "evil.example");
         assertThat(response.statusCode()).isEqualTo(200);
@@ -40,7 +37,7 @@ class OpenApiExportTest extends IntegrationTest {
         for (Map.Entry<String, JsonNode> path : contract.get("paths").properties()) {
             for (String method : List.of("get", "post", "delete")) {
                 JsonNode expected = path.getValue().get(method);
-                if (expected == null || NOT_YET_IMPLEMENTED.contains(expected.get("operationId").stringValue())) {
+                if (expected == null) {
                     continue;
                 }
                 String name = expected.get("operationId").stringValue();
@@ -64,10 +61,10 @@ class OpenApiExportTest extends IntegrationTest {
                 compared.add(name);
             }
         }
-        assertThat(compared).containsExactlyInAnyOrder("createLink", "getLink", "deleteLink", "followLink");
+        assertThat(compared).containsExactlyInAnyOrder("createLink", "getLink", "deleteLink", "getLinkStats", "followLink");
 
         for (String schema : List.of("CreateLinkRequest", "Link", "LinkDetails", "Problem", "ValidationProblem",
-                "FieldError")) {
+                "FieldError", "LinkStats", "DailyClicks", "ReferrerClicks")) {
             assertThat(members(generated, schema, "properties")).as(schema)
                     .isEqualTo(members(contract, schema, "properties"));
             assertThat(members(generated, schema, "required")).as(schema)

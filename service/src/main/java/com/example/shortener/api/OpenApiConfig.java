@@ -59,6 +59,8 @@ public class OpenApiConfig {
                 .addServersItem(new Server().url(properties.publicBaseUrl()))
                 .addTagsItem(new Tag().name("Links")
                         .description("Create, read and delete links. Requires an API key."))
+                .addTagsItem(new Tag().name("Statistics")
+                        .description("Click analytics for a link. Requires an API key."))
                 .addTagsItem(new Tag().name("Redirects")
                         .description("Public redirects from short codes to long URLs."))
                 .components(components());
@@ -108,6 +110,9 @@ public class OpenApiConfig {
                 "The body is not readable JSON (`malformed-request`), or a field or the `Idempotency-Key` header is "
                         + "invalid (`validation-error`).",
                 new JsonSchema().oneOf(List.of(ref("ValidationProblem"), ref("MalformedRequestProblem")))));
+        components.addResponses("InvalidPeriod", response(
+                "A date is malformed, `from` is later than `to`, or the period is longer than 366 days.",
+                ref("ValidationProblem")));
         components.addResponses("Conflict", problem(
                 "Either the alias is already the code of a link (`alias-taken`), or a request with the same "
                         + "`Idempotency-Key` is still being processed (`idempotency-in-progress`)."));
@@ -133,7 +138,8 @@ public class OpenApiConfig {
                         + "client IP."));
         components.addResponses("InternalServerError", problem(
                 "An unexpected error occurred. The response reveals no internal details."));
-        components.addResponses("ServiceUnavailable", retryable("The database is unavailable or too slow."));
+        components.addResponses("ServiceUnavailable", retryable(
+                "The database is unavailable or too slow, or too many statistics requests are running."));
         return components;
     }
 

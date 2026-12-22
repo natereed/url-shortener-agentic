@@ -63,9 +63,10 @@ class RedirectController {
     @Operation(operationId = "followLink", summary = "Redirect to the long URL", security = {}, description = """
             Redirects a visitor to the link's long URL. No API key is needed.
 
-            Requests are rate-limited per client IP, and those ending in 404 or 410 count towards the limit.
+            Each 302 records one click, unless the click queue is full. Other responses record none. Requests are \
+            rate-limited per client IP, and those ending in 404 or 410 count towards the limit.
 
-            `HEAD` returns the same status and headers.""")
+            `HEAD` returns the same status and headers but records no click.""")
     @ApiResponse(responseCode = "302", description = "The link is active. The response has no body.",
             content = @Content,
             headers = {
@@ -74,7 +75,8 @@ class RedirectController {
                         schema = @Schema(type = "string", format = "uri", maxLength = 2048,
                                 pattern = OpenApiConfig.LONG_URL_PATTERN)),
                 @Header(name = "Cache-Control", required = true,
-                        description = "Prevents caching, so deletion or expiry takes effect immediately.",
+                        description = "Prevents caching, so later clicks are counted and deletion or expiry takes "
+                                + "effect immediately.",
                         schema = @Schema(type = "string", _const = "no-store"))
             })
     @ApiResponse(responseCode = "404", ref = OpenApiConfig.RESPONSES + "LinkNotFound")

@@ -15,6 +15,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
+import java.sql.ResultSet;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -144,6 +145,29 @@ class StartupTest {
         try (ConfigurableApplicationContext app = start(settings)) {
             assertThat(call(app, OTHER, "/api/v1/links/1000", null).statusCode()).isEqualTo(200);
             assertThat(call(app, NEW, "/api/v1/links/1000", null).statusCode()).isEqualTo(404);
+        }
+    }
+
+    @Test
+    @DisplayName("NFR-13, NFR-28: a normal shutdown writes the clicks that are still queued")
+    void drainsClicksOnShutdown() throws Exception {
+        createDatabase("drain");
+        Map<String, String> settings = settings("drain");
+        settings.put("SHORTENER_API_KEYS", "web:" + OLD);
+        settings.put("SHORTENER_CLICK_FLUSH_INTERVAL", "1h");
+        try (ConfigurableApplicationContext app = start(settings)) {
+            call(app, OLD, "/api/v1/links", "{\"url\": \"https://example.com/\"}");
+            for (int i = 0; i < 7; i++) {
+                assertThat(call(app, OLD, "/1000", null).statusCode()).isEqualTo(302);
+            }
+            assertThat(call(app, OLD, "/actuator/prometheus", null).body())
+                    .contains("shortener_click_queue_depth 7.0", "shortener_clicks_written_total 0.0");
+        }
+        try (Connection connection = DriverManager.getConnection(
+                settings.get("SHORTENER_DB_URL"), POSTGRES.getUsername(), POSTGRES.getPassword());
+                ResultSet clicks = connection.createStatement().executeQuery("SELECT count(*) FROM click_events")) {
+            clicks.next();
+            assertThat(clicks.getInt(1)).isEqualTo(7);
         }
     }
 
