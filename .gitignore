@@ -1,0 +1,6 @@
+.staging/
+.blocked/
+.*.incoming/
+.*.previous/
+__pycache__/
+*.py[cod]
