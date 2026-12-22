@@ -58,9 +58,23 @@ class IdempotencyRepository {
                 .update();
     }
 
-    int deleteExpired(Instant now) {
-        return jdbc.sql("DELETE FROM idempotency_keys WHERE expires_at <= :now")
+    /**
+     * Deletes at most {@code limit} records that expired by {@code now}, and returns how many.
+     * Skips records that a create is replacing, because waiting for it could use up the query timeout.
+     */
+    int deleteExpired(Instant now, int limit) {
+        return jdbc.sql("""
+                        WITH batch AS (
+                            SELECT ctid FROM idempotency_keys
+                            WHERE expires_at <= :now
+                            ORDER BY expires_at
+                            LIMIT :limit
+                            FOR UPDATE SKIP LOCKED
+                        )
+                        DELETE FROM idempotency_keys USING batch WHERE idempotency_keys.ctid = batch.ctid
+                        """)
                 .param("now", LinkRepository.utc(now))
+                .param("limit", limit)
                 .update();
     }
 }

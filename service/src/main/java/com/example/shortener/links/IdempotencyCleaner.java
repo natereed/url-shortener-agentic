@@ -1,6 +1,7 @@
 package com.example.shortener.links;
 
 import java.time.Clock;
+import java.time.Instant;
 import java.util.concurrent.TimeUnit;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -13,6 +14,9 @@ class IdempotencyCleaner {
 
     private static final Logger log = LoggerFactory.getLogger(IdempotencyCleaner.class);
 
+    /** Small enough that one batch finishes well within the query timeout. */
+    static final int BATCH_SIZE = 1_000;
+
     private final IdempotencyRepository repository;
     private final Clock clock;
 
@@ -21,12 +25,21 @@ class IdempotencyCleaner {
         this.clock = clock;
     }
 
+    /** Each batch commits on its own, so a failure keeps the progress made before it. */
     @Scheduled(initialDelay = 1, fixedDelay = 1, timeUnit = TimeUnit.HOURS)
     void clean() {
+        Instant now = clock.instant();
+        long total = 0;
         try {
-            log.info("Deleted {} expired idempotency records", repository.deleteExpired(clock.instant()));
+            int deleted;
+            do {
+                deleted = repository.deleteExpired(now, BATCH_SIZE);
+                total += deleted;
+            } while (deleted > 0);
+            log.info("Deleted {} expired idempotency records", total);
         } catch (RuntimeException e) {
-            log.warn("Could not delete expired idempotency records: {}", e.getClass().getSimpleName());
+            log.warn("Could not delete expired idempotency records after deleting {}: {}", total,
+                    e.getClass().getSimpleName());
         }
     }
 }

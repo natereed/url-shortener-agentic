@@ -19,6 +19,9 @@ class IdempotencyTest extends IntegrationTest {
     @Autowired
     private IdempotencyCleaner cleaner;
 
+    @Autowired
+    private IdempotencyRepository repository;
+
     private final String idempotencyKey = UUID.randomUUID().toString();
 
     private HttpResponse<String> createWithKey(String apiKey, String body) {
@@ -70,6 +73,60 @@ class IdempotencyTest extends IntegrationTest {
         cleaner.clean();
         assertThat(jdbc.sql("SELECT count(*) FROM idempotency_keys WHERE idempotency_key = :key")
                 .param("key", idempotencyKey).query(Long.class).single()).isZero();
+    }
+
+    @Test
+    @DisplayName("T-9: the cleanup job clears a backlog larger than one batch, and keeps unexpired records")
+    void cleansBacklogInBatches() {
+        int batch = IdempotencyCleaner.BATCH_SIZE;
+        createWithKey(ALICE, body(uniqueUrl()));
+        insertExpired(3 * batch + 1);
+
+        assertThat(repository.deleteExpired(Instant.now(), batch)).isEqualTo(batch);
+        assertThat(expiredCount()).isGreaterThan(2L * batch);
+
+        cleaner.clean();
+        assertThat(expiredCount()).isZero();
+        assertThat(jdbc.sql("SELECT count(*) FROM idempotency_keys WHERE idempotency_key = :key")
+                .param("key", idempotencyKey).query(Long.class).single()).isEqualTo(1);
+    }
+
+    @Test
+    @DisplayName("T-9: the cleanup job does not wait for a record that is locked by a create")
+    void cleanupSkipsLockedRecords() throws Exception {
+        createWithKey(ALICE, body(uniqueUrl()));
+        expireRecord();
+        insertExpired(10);
+        try (Connection other = DriverManager.getConnection(
+                POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
+                PreparedStatement lock = other.prepareStatement(
+                        "SELECT 1 FROM idempotency_keys WHERE idempotency_key = ? FOR UPDATE")) {
+            other.setAutoCommit(false);
+            lock.setString(1, idempotencyKey);
+            lock.execute();
+            cleaner.clean();
+            assertThat(expiredCount()).isEqualTo(1);
+        }
+        cleaner.clean();
+        assertThat(expiredCount()).isZero();
+    }
+
+    private void insertExpired(int count) {
+        jdbc.sql("""
+                        INSERT INTO idempotency_keys
+                            (api_key_id, idempotency_key, request_hash, response_status, response_body, expires_at)
+                        SELECT api_keys.id, :prefix || n, decode(repeat('00', 32), 'hex'), 201, '{}',
+                            now() - interval '1 minute'
+                        FROM api_keys, generate_series(1, :count) n WHERE api_keys.name = 'alice'
+                        """)
+                .param("prefix", idempotencyKey + "-")
+                .param("count", count)
+                .update();
+    }
+
+    private long expiredCount() {
+        return jdbc.sql("SELECT count(*) FROM idempotency_keys WHERE expires_at <= now()")
+                .query(Long.class).single();
     }
 
     private void expireRecord() {
