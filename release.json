@@ -1,0 +1,75 @@
+{
+  "ready": true,
+  "checklist": [
+    {
+      "item": "Build and tests",
+      "status": "pass",
+      "evidence": "test-report.md: `mvn -q -B verify` passed with 335 tests, 0 failures, 0 errors and 0 skipped. All three runs with the new tests passed. Seven defects seeded one at a time were all caught. This review read the report and the test source but did not re-run the build."
+    },
+    {
+      "item": "Contract coverage",
+      "status": "pass",
+      "evidence": "OpenApiExportTest compares the generated OpenAPI document with contract/openapi.yaml for all 5 operations (createLink, getLink, deleteLink, getLinkStats, followLink): parameters, security, response statuses, headers, media types, schema member and required names, and problem types. It does not compare schema constraints such as patterns and lengths. There is one known behavioural deviation: a path with an encoded slash gets 400 `malformed-request`, where the contract gives 404 for a malformed code. It is accepted for this release because no valid code can contain a slash, the response is still a contract-defined problem type, and the block is deliberate (SecurityConfig.httpFirewall). See known_limitations."
+    },
+    {
+      "item": "Requirement and mitigation traceability",
+      "status": "pass",
+      "evidence": "test-report.md maps FR-1 to FR-56 and M-1 to M-66 to named tests. TraceabilityTest fails the build if any of these ids is no longer named in a test, or if a test is disabled or uses assumptions. It checks that ids are named, not how well they are tested. The report states that M-9 and M-46 are only partly observed. The requirements and the threat model were not inputs to this review, so the totals of 56 and 66 come from the test report and TraceabilityTest."
+    },
+    {
+      "item": "Non-functional requirements",
+      "status": "pass",
+      "evidence": "Test names cover NFR-1 to NFR-28 and NFR-30 to NFR-32. NFR-29 was checked by hand. Load profile, run once: redirects at 500/s had p95 3.2 ms and p99 7.9 ms (targets 50 and 100 ms); creates and details at 50/s had p95 17.2 ms after warm-up (target 200 ms); statistics over one million clicks had p95 665 ms (target 1 s). Client and server shared one machine, so the figures are indicative."
+    },
+    {
+      "item": "Container image and deployment check",
+      "status": "pass",
+      "evidence": "test-report.md, NFR-29: checked by hand on 2026-12-22 on a clean clone of commit ca23a3c. The image built without cache, readiness gave 200 about 7 s after start, and migrations V1 to V4 applied. Create, redirect, details, statistics and delete worked. Shutdown took 1 s and all 41 clicks were stored. The Dockerfile runs the service as a non-root user."
+    },
+    {
+      "item": "Secrets",
+      "status": "pass",
+      "evidence": "application.yaml has no default for the database credentials, visitor-hash salt or API keys. A pattern search of the inputs found only labelled development values in compose.yaml and the READMEs, test fixtures, and placeholders or `openssl rand` commands in the documentation. StartupTest checks that the compose values do not appear in src/main and that weak secrets stop startup without being printed. Other tests check that API keys are stored only as SHA-256 hashes and do not appear in logs, responses or metrics. `.env` is excluded from Git and from the image build. No dedicated secret scanner was run."
+    },
+    {
+      "item": "Configuration",
+      "status": "pass",
+      "evidence": "Settings come from environment variables and ShortenerProperties validates them at startup. StartupTest shows that each of the five required settings, if missing, stops startup with a message that names it. The variables and defaults in the README's configuration tables match application.yaml."
+    },
+    {
+      "item": "Observability",
+      "status": "pass",
+      "evidence": "Liveness, readiness and Prometheus endpoints are exposed; other Actuator endpoints give 404. The code registers metrics for redirects, rate limiting, queue depth, and written and dropped clicks. Logs are ECS JSON with request ids, and creates and deletes are logged with the API key's name. These are covered by ErrorsAndOperationsTest, DatabaseOutageTest, StartupTest and AbuseTest. operations.md gives eight suggested alerts, linked to runbook sections. The gaps it lists are under risks."
+    },
+    {
+      "item": "Documentation",
+      "status": "pass",
+      "evidence": "README.md covers quick start, configuration, API keys, every operation, errors and analytics. operations.md covers deployment, health, metrics and alerts, logs, backup and restore, migrations, scaling limits and a runbook. Two gaps do not block the release: the runbook was not compared with the architecture's failure modes, and the encoded-slash deviation is not documented for API clients."
+    }
+  ],
+  "risks": [
+    "Deployment behind a proxy: without SHORTENER_TRUSTED_PROXIES, all visitors share one rate limit and count as one address in statistics. Set it before going live.",
+    "Public operational endpoints: `/actuator/health`, `/actuator/prometheus` and `/v3/api-docs` need no authentication and are not rate-limited. Block `/actuator/` and `/v3/` from the internet at the proxy. The service is configured for plain HTTP only, so the proxy must also terminate TLS.",
+    "PostgreSQL is a single point of failure: there is no cache, so redirects also give 503 during a database outage. The repository sets up no backups.",
+    "Restoring an older backup can give codes already in circulation to new links, unless the operator advances link_code_seq as operations.md describes. The report has no evidence that the restore procedure was rehearsed.",
+    "There are no down migrations. Rolling back a schema change needs a backup or a new migration.",
+    "Requests with invalid API keys are not rate-limited, and each key of 32 or more characters costs a database query. Limit `/api/` by address at the proxy.",
+    "Links and clicks are never cleaned up, so storage grows without limit and statistics slow down. Monitor disk space and agree a retention period.",
+    "Monitoring gaps: Prometheus gets no latency percentiles, clicks lost in a crash are not counted, and clicks dropped at shutdown are normally visible only in the log.",
+    "No automated test covers the container image or Compose, so later changes could break them unnoticed. Repeat the manual check or automate it.",
+    "The inputs contain no dependency or image vulnerability scan. The base images use floating tags, so a rebuild may differ from the image that was checked. Scan the release image and pin it by digest.",
+    "The runbook's failure modes were derived from the code, not the architecture document, so the list may be incomplete.",
+    "Load figures come from one run on a shared machine. More than 500 redirects per second is untested, and creates and details had a p95 of 324.9 ms during the 2 s warm-up, above the 200 ms target.",
+    "The threat model's residual risks R-1 to R-11 are reported as accepted. Their content was not available to this review."
+  ],
+  "known_limitations": [
+    "Single counter: all generated codes come from one PostgreSQL sequence, so creates cannot be split across databases. Codes are sequential, can be guessed, and reveal how many links are created.",
+    "In-memory rate limits: they are per instance and reset at restart. With N instances a client can get up to N times the limit.",
+    "In-memory click queue: each instance holds up to 10,000 clicks and has one writer thread. Clicks are lost when the queue is full, after three failed inserts, when shutdown runs out of time, or in a crash. A retry can rarely store clicks twice, so the figures are not suitable for billing.",
+    "Encoded slashes: paths such as `/a%2Fb` and `/a%252Fb` get 400 `malformed-request` instead of the contract's 404. This is deliberate hardening and is not fixed. Either amend the contract or change the response in a later release.",
+    "API keys are managed only through configuration and a restart. A name has one key at a time, so rotation has no overlap, and an empty list does not revoke the last key.",
+    "Unique visitors is an estimate based on a salted hash of IP address and user agent. Changing the salt makes returning visitors count as new.",
+    "At default settings, about four instances is the most that PostgreSQL's default connection limit allows.",
+    "compose.yaml is for local development only. It uses published credentials and has no restart policy."
+  ]
+}
