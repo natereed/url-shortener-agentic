@@ -1,0 +1,106 @@
+package com.example.shortener.links;
+
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.time.Instant;
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
+import java.util.HexFormat;
+import java.util.Optional;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.stereotype.Repository;
+
+@Repository
+class LinkRepository {
+
+    private static final String COLUMNS = "id, code, url, created_at, expires_at, deleted_at";
+
+    private final JdbcClient jdbc;
+
+    LinkRepository(JdbcClient jdbc) {
+        this.jdbc = jdbc;
+    }
+
+    Optional<Link> findByCode(String code) {
+        return jdbc.sql("SELECT " + COLUMNS + " FROM links WHERE code = :code")
+                .param("code", code)
+                .query(LinkRepository::map)
+                .optional();
+    }
+
+    Optional<Link> findOwned(long ownerId, String code) {
+        return jdbc.sql("SELECT " + COLUMNS + " FROM links WHERE code = :code AND api_key_id = :owner")
+                .param("code", code)
+                .param("owner", ownerId)
+                .query(LinkRepository::map)
+                .optional();
+    }
+
+    Optional<Link> findActiveDuplicate(long ownerId, byte[] normalizedUrlHash, Instant now) {
+        return jdbc.sql("SELECT " + COLUMNS + """
+                         FROM links
+                        WHERE api_key_id = :owner AND normalized_url_hash = :hash
+                          AND NOT custom_alias AND deleted_at IS NULL
+                          AND (expires_at IS NULL OR expires_at > :now)
+                        ORDER BY id LIMIT 1
+                        """)
+                .param("owner", ownerId)
+                .param("hash", normalizedUrlHash)
+                .param("now", utc(now))
+                .query(LinkRepository::map)
+                .optional();
+    }
+
+    /** Inserts a link, or returns empty if its code is already taken. */
+    Optional<Link> insert(long ownerId, String code, boolean customAlias, String url,
+            byte[] normalizedUrlHash, Instant createdAt, Instant expiresAt) {
+        return jdbc.sql("""
+                        INSERT INTO links
+                            (code, api_key_id, url, normalized_url_hash, custom_alias, created_at, expires_at)
+                        VALUES (:code, :owner, :url, :hash, :alias, :created, CAST(:expires AS timestamptz))
+                        ON CONFLICT (code) DO NOTHING
+                        RETURNING\s""" + COLUMNS)
+                .param("code", code)
+                .param("owner", ownerId)
+                .param("url", url)
+                .param("hash", normalizedUrlHash)
+                .param("alias", customAlias)
+                .param("created", utc(createdAt))
+                .param("expires", utc(expiresAt))
+                .query(LinkRepository::map)
+                .optional();
+    }
+
+    /** Marks a link as deleted, keeping an earlier deletion time. Returns false if the owner has no such link. */
+    boolean softDelete(long ownerId, String code, Instant now) {
+        return jdbc.sql("""
+                        UPDATE links SET deleted_at = COALESCE(deleted_at, :now)
+                        WHERE code = :code AND api_key_id = :owner
+                        """)
+                .param("now", utc(now))
+                .param("code", code)
+                .param("owner", ownerId)
+                .update() == 1;
+    }
+
+    /** Serializes duplicate checks for one owner and URL until the transaction ends. */
+    void lockDuplicates(long ownerId, byte[] normalizedUrlHash) {
+        long id = Hashes.lockId("duplicate", Long.toString(ownerId),
+                HexFormat.of().formatHex(normalizedUrlHash));
+        jdbc.sql("SELECT pg_advisory_xact_lock(:id)").param("id", id).query(rs -> { });
+    }
+
+    static OffsetDateTime utc(Instant instant) {
+        return instant == null ? null : instant.atOffset(ZoneOffset.UTC);
+    }
+
+    private static Link map(ResultSet rs, int row) throws SQLException {
+        return new Link(rs.getLong("id"), rs.getString("code"), rs.getString("url"),
+                instant(rs, "created_at"), instant(rs, "expires_at"), instant(rs, "deleted_at"));
+    }
+
+    private static Instant instant(ResultSet rs, String column) throws SQLException {
+        OffsetDateTime value = rs.getObject(column, OffsetDateTime.class);
+        return value == null ? null : value.toInstant();
+    }
+}

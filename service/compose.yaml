@@ -1,0 +1,37 @@
+# Local development only. Every credential below is a published development value:
+# never use them anywhere else.
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: shortener
+      POSTGRES_USER: shortener
+      POSTGRES_PASSWORD: local-development-only
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      # Over TCP, because the image's setup phase only listens on a socket.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U shortener -d shortener"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  shortener:
+    build: .
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      SHORTENER_PUBLIC_BASE_URL: http://localhost:8080
+      SHORTENER_DB_URL: jdbc:postgresql://postgres:5432/shortener
+      SHORTENER_DB_USERNAME: shortener
+      SHORTENER_DB_PASSWORD: local-development-only
+      SHORTENER_VISITOR_HASH_SALT: local-development-only-salt-0123456789
+      SHORTENER_API_KEYS: dev:local-development-only-key-0123456789
+    # Longer than both 35-second shutdown phases together.
+    stop_grace_period: 75s
+
+volumes:
+  postgres-data:

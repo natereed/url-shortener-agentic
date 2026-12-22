@@ -1,0 +1,205 @@
+package com.example.shortener.api;
+
+import com.example.shortener.config.ShortenerProperties;
+import com.example.shortener.links.InvalidRequestException.FieldError;
+import io.swagger.v3.core.converter.ModelConverters;
+import io.swagger.v3.oas.models.Components;
+import io.swagger.v3.oas.models.OpenAPI;
+import io.swagger.v3.oas.models.headers.Header;
+import io.swagger.v3.oas.models.info.Info;
+import io.swagger.v3.oas.models.media.Content;
+import io.swagger.v3.oas.models.media.JsonSchema;
+import io.swagger.v3.oas.models.media.MediaType;
+import io.swagger.v3.oas.models.media.Schema;
+import io.swagger.v3.oas.models.parameters.Parameter;
+import io.swagger.v3.oas.models.responses.ApiResponse;
+import io.swagger.v3.oas.models.security.SecurityScheme;
+import io.swagger.v3.oas.models.servers.Server;
+import io.swagger.v3.oas.models.tags.Tag;
+import java.math.BigDecimal;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Set;
+import org.springdoc.core.customizers.OpenApiCustomizer;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+
+/**
+ * The parts of the OpenAPI document that controllers share: error responses, headers and
+ * security. springdoc generates the rest from the controllers.
+ */
+@Configuration(proxyBeanMethods = false)
+public class OpenApiConfig {
+
+    public static final String API_KEY_SCHEME = "ApiKeyAuth";
+    public static final String RESPONSES = "#/components/responses/";
+    public static final String CODE_PATTERN = "^[A-Za-z0-9_-]{3,32}$";
+    public static final String LONG_URL_PATTERN = "^[Hh][Tt][Tt][Pp][Ss]?://[!-~]+$";
+
+    private static final String SCHEMAS = "#/components/schemas/";
+    private static final String HEADERS = "#/components/headers/";
+    private static final String RETRY_AFTER = "Retry-After";
+
+    @Bean
+    OpenAPI openApi(ShortenerProperties properties) {
+        return new OpenAPI()
+                .info(new Info().title("URL Shortener API").version("1.0.0")
+                        .summary("Create short links, redirect visitors and report click analytics.")
+                        .description("""
+                                Management operations live under `/api/v1` and require an API key in the `X-API-Key` \
+                                header. The redirect, `GET /{code}`, is public.
+
+                                Every error is an RFC 9457 problem detail with content type \
+                                `application/problem+json`. The `type` member is the stable identifier for clients \
+                                to act on.
+
+                                Codes are sequential and can be enumerated, so a short link must not be relied on to \
+                                keep its destination secret."""))
+                // Set explicitly, because springdoc would otherwise use the request's Host header.
+                .addServersItem(new Server().url(properties.publicBaseUrl()))
+                .addTagsItem(new Tag().name("Links")
+                        .description("Create, read and delete links. Requires an API key."))
+                .addTagsItem(new Tag().name("Redirects")
+                        .description("Public redirects from short codes to long URLs."))
+                .components(components());
+    }
+
+    /** Every operation accepts and returns a request id. */
+    @Bean
+    OpenApiCustomizer requestIds() {
+        return api -> {
+            api.getPaths().values().stream().flatMap(path -> path.readOperations().stream()).forEach(operation -> {
+                operation.addParametersItem(new Parameter().$ref("#/components/parameters/RequestId"));
+                operation.getResponses().values().stream()
+                        .filter(response -> response.get$ref() == null)
+                        .forEach(response -> response.addHeaderObject(RequestIds.HEADER, requestIdHeader()));
+            });
+        };
+    }
+
+    private static Components components() {
+        Components components = new Components()
+                .addSecuritySchemes(API_KEY_SCHEME, new SecurityScheme()
+                        .type(SecurityScheme.Type.APIKEY).in(SecurityScheme.In.HEADER).name("X-API-Key")
+                        .description("The caller's API key. It identifies the owner of links and is rate-limited "
+                                + "separately from other keys."))
+                .addParameters("RequestId", new Parameter().name(RequestIds.HEADER).in("header").required(false)
+                        .description("An optional request id for correlating logs. It is reused if it matches the "
+                                + "pattern. Otherwise a new id is generated; it never causes an error.")
+                        .schema(ref("RequestId")))
+                .addHeaders(RequestIds.HEADER, new Header().required(true)
+                        .description("The id of this request, for correlating with service logs.")
+                        .schema(ref("RequestId")))
+                .addHeaders(RETRY_AFTER, new Header().required(true)
+                        .description("The number of seconds to wait before trying again.")
+                        .schema(type("integer").minimum(BigDecimal.ONE)))
+                .addSchemas("RequestId", type("string").minLength(1).maxLength(64)
+                        .pattern("^[A-Za-z0-9._-]{1,64}$"))
+                .addSchemas("Problem", problemSchema())
+                .addSchemas("ValidationProblem", validationProblemSchema())
+                .addSchemas("MalformedRequestProblem", specialized(ProblemType.MALFORMED_REQUEST)
+                        .description("A problem detail for a request that could not be read."));
+        ModelConverters.getInstance(true).read(FieldError.class).forEach((name, schema) -> {
+            schema.setRequired(List.of("field", "message"));
+            components.addSchemas(name, schema);
+        });
+
+        components.addResponses("BadRequest", response(
+                "The body is not readable JSON (`malformed-request`), or a field or the `Idempotency-Key` header is "
+                        + "invalid (`validation-error`).",
+                new JsonSchema().oneOf(List.of(ref("ValidationProblem"), ref("MalformedRequestProblem")))));
+        components.addResponses("Conflict", problem(
+                "Either the alias is already the code of a link (`alias-taken`), or a request with the same "
+                        + "`Idempotency-Key` is still being processed (`idempotency-in-progress`)."));
+        components.addResponses("Unauthorized", problem(
+                "The `X-API-Key` header is missing or its key is invalid or revoked. The response is the same "
+                        + "whether or not the requested code exists."));
+        components.addResponses("ManagedLinkNotFound", problem(
+                "The code does not exist, or the link belongs to another API key. The two cases cannot be told "
+                        + "apart from the response."));
+        components.addResponses("LinkNotFound", problem(
+                "No link has this code. This includes values that do not have the shape of a code."));
+        components.addResponses("LinkGone", problem("The link has expired or was deleted."));
+        components.addResponses("NotAcceptable", problem(
+                "The request's `Accept` header does not allow `application/json`."));
+        components.addResponses("ContentTooLarge", problem("The request body is larger than 16 KB."));
+        components.addResponses("UnsupportedMediaType", problem(
+                "The request body's content type is not `application/json`."));
+        components.addResponses("IdempotencyKeyReused", problem(
+                "The `Idempotency-Key` was already used by this API key for a completed create with a different "
+                        + "body."));
+        components.addResponses("TooManyRequests", retryable(
+                "The rate limit was exceeded. Management operations are limited per API key, and redirects per "
+                        + "client IP."));
+        components.addResponses("InternalServerError", problem(
+                "An unexpected error occurred. The response reveals no internal details."));
+        components.addResponses("ServiceUnavailable", retryable("The database is unavailable or too slow."));
+        return components;
+    }
+
+    private static ApiResponse problem(String description) {
+        return response(description, ref("Problem"));
+    }
+
+    private static ApiResponse retryable(String description) {
+        ApiResponse response = problem(description);
+        response.addHeaderObject(RETRY_AFTER, new Header().$ref(HEADERS + RETRY_AFTER));
+        return response;
+    }
+
+    private static ApiResponse response(String description, Schema<?> schema) {
+        ApiResponse response = new ApiResponse().description(description).content(new Content()
+                .addMediaType("application/problem+json", new MediaType().schema(schema)));
+        response.addHeaderObject(RequestIds.HEADER, requestIdHeader());
+        return response;
+    }
+
+    private static Header requestIdHeader() {
+        return new Header().$ref(HEADERS + RequestIds.HEADER);
+    }
+
+    private static Schema<?> problemSchema() {
+        Schema<Object> type = type("string").format("uri")
+                .description("Identifies the kind of problem. Stable across releases.");
+        type.setEnum(Arrays.stream(ProblemType.values()).<Object>map(ProblemType::urn).toList());
+        return type("object").description("An RFC 9457 problem detail.")
+                .addProperty("type", type)
+                .addProperty("title", type("string").minLength(1))
+                .addProperty("status", type("integer")
+                        .minimum(BigDecimal.valueOf(400)).maximum(BigDecimal.valueOf(599)))
+                .addProperty("detail", type("string").minLength(1))
+                .addProperty("instance", type("string").format("uri-reference")
+                        .description("The path of the request, without its query string."))
+                .required(List.of("type", "title", "status", "detail", "instance"));
+    }
+
+    private static Schema<?> validationProblemSchema() {
+        Schema<?> schema = specialized(ProblemType.VALIDATION_ERROR)
+                .description("A problem detail that names each invalid field or parameter.");
+        schema.getAllOf().getLast()
+                .addProperty("errors", type("array").items(ref("FieldError")).minItems(1))
+                .required(List.of("errors"));
+        return schema;
+    }
+
+    private static Schema<?> specialized(ProblemType problem) {
+        Schema<Object> type = type("string");
+        type.setConst(problem.urn());
+        Schema<Object> status = type("integer");
+        status.setConst(problem.status());
+        return new JsonSchema().allOf(List.of(ref("Problem"),
+                type("object").addProperty("type", type).addProperty("status", status)));
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Schema<Object> type(String type) {
+        Schema<Object> schema = new JsonSchema();
+        schema.setTypes(Set.of(type));
+        return schema;
+    }
+
+    @SuppressWarnings("rawtypes")
+    private static Schema ref(String name) {
+        return new JsonSchema().$ref(SCHEMAS + name);
+    }
+}
