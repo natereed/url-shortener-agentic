@@ -1,0 +1,1072 @@
+openapi: 3.1.0
+info:
+  title: URL Shortener API
+  version: 1.0.0
+  summary: Create short links, redirect visitors and report click analytics.
+  description: |
+    Management operations live under `/api/v1` and require an API key in the
+    `X-API-Key` header. The redirect, `GET /{code}`, is public.
+
+    **Ownership.** A link belongs to the API key that created it. For any other
+    key, the link behaves exactly as if it did not exist (404, never 403).
+
+    **Links are public.** Codes are sequential and can be enumerated, so a short
+    link must not be relied on to keep its destination secret.
+
+    **Times.** Response timestamps are ISO 8601 in UTC. Days in statistics are
+    UTC days.
+
+    **Errors.** Every error is an RFC 9457 problem detail with content type
+    `application/problem+json`, whatever the request's `Accept` header. The
+    `type` member is the stable identifier for clients to act on; `title` and
+    `detail` are for people and may change. Errors never contain API keys,
+    stack traces, SQL or internal class names.
+
+    **Requests that match no operation.** These also get problem details: 400
+    (`malformed-request`) if the HTTP request itself is invalid, 404
+    (`not-found`) for an unknown path, and 405 (`method-not-allowed`) with an
+    `Allow` header for an unsupported method.
+
+    **Request ids.** Every response carries an `X-Request-Id` header.
+
+tags:
+  - name: Links
+    description: Create, read and delete links. Requires an API key.
+  - name: Statistics
+    description: Click analytics for a link. Requires an API key.
+  - name: Redirects
+    description: Public redirects from short codes to long URLs.
+
+paths:
+  /api/v1/links:
+    parameters:
+      - $ref: '#/components/parameters/RequestId'
+    post:
+      operationId: createLink
+      tags:
+        - Links
+      summary: Create a short link
+      description: |
+        Creates a link and returns 201.
+
+        **Duplicates.** If the request has no `alias` and the same API key
+        already has an active link without an alias for the same normalized URL,
+        that link is returned with 200 and nothing is created. Its expiry is
+        unchanged, even if the request has a different `expiresAt`. Links of
+        other keys, links with an alias, and expired or deleted links never
+        match.
+
+        For this comparison only, the scheme and host are lower-cased, a default
+        port is removed and the fragment is removed. The path and query are
+        compared unchanged.
+
+        **Safe retries.** Send an `Idempotency-Key` to retry without creating a
+        second link. See that header's description.
+      security:
+        - ApiKeyAuth: []
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        description: The link to create. The body may be at most 16 KB.
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateLinkRequest'
+            examples:
+              generatedCode:
+                summary: Generated code
+                value:
+                  url: https://example.com/articles/42?ref=newsletter
+              customAlias:
+                summary: Custom alias with an expiry
+                value:
+                  url: https://example.com/spring-sale
+                  alias: spring-sale
+                  expiresAt: '2030-04-01T00:00:00Z'
+      responses:
+        '200':
+          description: |
+            An existing active link for the same normalized URL. Nothing was
+            created. An idempotent replay of a request that originally returned
+            200 also returns 200.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/X-Request-Id'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Link'
+              examples:
+                existingLink:
+                  $ref: '#/components/examples/GeneratedLink'
+        '201':
+          description: |
+            The link was created. An idempotent replay of a request that
+            originally returned 201 also returns 201, with the original body.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/X-Request-Id'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Link'
+              examples:
+                generatedCode:
+                  $ref: '#/components/examples/GeneratedLink'
+                customAlias:
+                  $ref: '#/components/examples/AliasLink'
+        '400':
+          description: |
+            The body is not readable JSON (`malformed-request`), or a field or
+            the `Idempotency-Key` header is invalid (`validation-error`).
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/X-Request-Id'
+          content:
+            application/problem+json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/ValidationProblem'
+                  - $ref: '#/components/schemas/MalformedRequestProblem'
+              examples:
+                invalidFields:
+                  summary: Invalid fields
+                  value:
+                    type: urn:shortener:problem:validation-error
+                    title: Validation failed
+                    status: 400
+                    detail: One or more values are invalid.
+                    instance: /api/v1/links
+                    errors:
+                      - field: url
+                        message: must use the http or https scheme
+                      - field: alias
+                        message: is a reserved word
+                malformedJson:
+                  summary: Unreadable JSON
+                  value:
+                    type: urn:shortener:problem:malformed-request
+                    title: Malformed request
+                    status: 400
+                    detail: The request body is not valid JSON.
+                    instance: /api/v1/links
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '406':
+          $ref: '#/components/responses/NotAcceptable'
+        '409':
+          description: |
+            One of two conflicts, told apart by `type`:
+
+            - `alias-taken`: the alias is already the code of a link, possibly
+              an expired or deleted one. Codes are never released, so choose
+              another alias.
+            - `idempotency-in-progress`: a request with the same
+              `Idempotency-Key` is still being processed. Retry shortly with the
+              same key and body.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/X-Request-Id'
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+              examples:
+                aliasTaken:
+                  summary: Alias already used
+                  value:
+                    type: urn:shortener:problem:alias-taken
+                    title: Alias already taken
+                    status: 409
+                    detail: The requested alias is already in use.
+                    instance: /api/v1/links
+                idempotencyInProgress:
+                  summary: First request still in progress
+                  value:
+                    type: urn:shortener:problem:idempotency-in-progress
+                    title: Request in progress
+                    status: 409
+                    detail: A request with this Idempotency-Key is still being processed.
+                    instance: /api/v1/links
+        '413':
+          description: The request body is larger than 16 KB.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/X-Request-Id'
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+              examples:
+                contentTooLarge:
+                  value:
+                    type: urn:shortener:problem:content-too-large
+                    title: Content too large
+                    status: 413
+                    detail: The request body exceeds the size limit.
+                    instance: /api/v1/links
+        '415':
+          description: The request body's content type is not `application/json`.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/X-Request-Id'
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+              examples:
+                unsupportedMediaType:
+                  value:
+                    type: urn:shortener:problem:unsupported-media-type
+                    title: Unsupported media type
+                    status: 415
+                    detail: The request body must be application/json.
+                    instance: /api/v1/links
+        '422':
+          description: |
+            The `Idempotency-Key` was already used by this API key for a
+            completed create with a different body.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/X-Request-Id'
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+              examples:
+                idempotencyKeyReused:
+                  value:
+                    type: urn:shortener:problem:idempotency-key-reused
+                    title: Idempotency key reused
+                    status: 422
+                    detail: This Idempotency-Key was already used with a different request body.
+                    instance: /api/v1/links
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /api/v1/links/{code}:
+    parameters:
+      - $ref: '#/components/parameters/Code'
+      - $ref: '#/components/parameters/RequestId'
+    get:
+      operationId: getLink
+      tags:
+        - Links
+      summary: Get a link's details
+      description: |
+        Returns the link to its owner. Expired and deleted links remain
+        readable, and `status` shows which state the link is in.
+      security:
+        - ApiKeyAuth: []
+      responses:
+        '200':
+          description: The link's details.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/X-Request-Id'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LinkDetails'
+              examples:
+                activeLink:
+                  summary: Active link that never expires
+                  value:
+                    code: '1000'
+                    shortUrl: http://localhost:8080/1000
+                    url: https://example.com/articles/42?ref=newsletter
+                    createdAt: '2030-01-15T09:30:00.123456Z'
+                    expiresAt: null
+                    status: active
+                expiredLink:
+                  summary: Expired link
+                  value:
+                    code: spring-sale
+                    shortUrl: http://localhost:8080/spring-sale
+                    url: https://example.com/spring-sale
+                    createdAt: '2030-01-15T09:30:00.123456Z'
+                    expiresAt: '2030-04-01T00:00:00Z'
+                    status: expired
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/ManagedLinkNotFound'
+        '406':
+          $ref: '#/components/responses/NotAcceptable'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+    delete:
+      operationId: deleteLink
+      tags:
+        - Links
+      summary: Delete a link
+      description: |
+        Soft-deletes the link. Its short URL then returns 410, its code is never
+        reused, and its details and statistics stay available to the owner.
+
+        Deleting a link that is already deleted also returns 204 and keeps the
+        original deletion time.
+      security:
+        - ApiKeyAuth: []
+      responses:
+        '204':
+          description: The link is deleted. The response has no body.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/X-Request-Id'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/ManagedLinkNotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /api/v1/links/{code}/stats:
+    parameters:
+      - $ref: '#/components/parameters/Code'
+      - $ref: '#/components/parameters/RequestId'
+    get:
+      operationId: getLinkStats
+      tags:
+        - Statistics
+      summary: Get a link's click statistics
+      description: |
+        Returns click statistics for a period of whole UTC days. Every figure is
+        limited to that period. Statistics stay available after the link expires
+        or is deleted.
+
+        | Given | Period |
+        |---|---|
+        | Neither `from` nor `to` | Today and the 29 days before it |
+        | Only `to` | The 30 days ending on `to` |
+        | Only `from` | From `from` to today |
+        | Both | From `from` to `to`, both inclusive |
+
+        The period may be at most 366 days. It is validated before the link is
+        looked up, so an invalid period gets 400 whether or not the code exists.
+
+        Clicks are written in the background and normally appear within
+        5 seconds. Some clicks may be lost under overload or in a crash.
+      security:
+        - ApiKeyAuth: []
+      parameters:
+        - name: from
+          in: query
+          required: false
+          description: |
+            First day of the period, in UTC, inclusive. Must not be later than
+            the last day of the period.
+          schema:
+            $ref: '#/components/schemas/UtcDate'
+          example: '2030-01-01'
+        - name: to
+          in: query
+          required: false
+          description: Last day of the period, in UTC, inclusive.
+          schema:
+            $ref: '#/components/schemas/UtcDate'
+          example: '2030-01-03'
+      responses:
+        '200':
+          description: Statistics for the period.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/X-Request-Id'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LinkStats'
+              examples:
+                threeDays:
+                  summary: Three-day period
+                  value:
+                    code: '1000'
+                    from: '2030-01-01'
+                    to: '2030-01-03'
+                    totalClicks: 17
+                    uniqueVisitors: 9
+                    clicksPerDay:
+                      - date: '2030-01-01'
+                        clicks: 12
+                      - date: '2030-01-02'
+                        clicks: 0
+                      - date: '2030-01-03'
+                        clicks: 5
+                    topReferrers:
+                      - host: news.example.org
+                        clicks: 8
+                      - host: www.example.net
+                        clicks: 3
+                    directClicks: 6
+        '400':
+          description: |
+            A date is malformed, `from` is later than `to`, or the period is
+            longer than 366 days.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/X-Request-Id'
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ValidationProblem'
+              examples:
+                invalidPeriod:
+                  value:
+                    type: urn:shortener:problem:validation-error
+                    title: Validation failed
+                    status: 400
+                    detail: One or more values are invalid.
+                    instance: /api/v1/links/1000/stats
+                    errors:
+                      - field: from
+                        message: must not be later than to
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/ManagedLinkNotFound'
+        '406':
+          $ref: '#/components/responses/NotAcceptable'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /{code}:
+    parameters:
+      - $ref: '#/components/parameters/Code'
+      - $ref: '#/components/parameters/RequestId'
+    get:
+      operationId: followLink
+      tags:
+        - Redirects
+      summary: Redirect to the long URL
+      description: |
+        Redirects a visitor to the link's long URL. No API key is needed.
+
+        Each 302 records one click, unless the click queue is full. Other
+        responses record none. Requests are rate-limited per client IP, and those
+        ending in 404 or 410 count towards the limit.
+
+        `HEAD` returns the same status and headers but records no click.
+      security: []
+      responses:
+        '302':
+          description: The link is active. The response has no body.
+          headers:
+            Location:
+              description: The long URL exactly as submitted, including any fragment.
+              required: true
+              schema:
+                $ref: '#/components/schemas/LongUrl'
+            Cache-Control:
+              description: |
+                Prevents caching, so later clicks are counted and deletion or
+                expiry takes effect immediately.
+              required: true
+              schema:
+                type: string
+                const: no-store
+            X-Request-Id:
+              $ref: '#/components/headers/X-Request-Id'
+        '404':
+          description: |
+            No link has this code. This includes values that do not have the
+            shape of a code.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/X-Request-Id'
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+              examples:
+                linkNotFound:
+                  value:
+                    type: urn:shortener:problem:link-not-found
+                    title: Link not found
+                    status: 404
+                    detail: No link was found for this code.
+                    instance: /unknown-code
+        '410':
+          description: The link has expired or was deleted.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/X-Request-Id'
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+              examples:
+                linkGone:
+                  value:
+                    type: urn:shortener:problem:link-gone
+                    title: Link no longer available
+                    status: 410
+                    detail: This link has expired or was deleted.
+                    instance: /spring-sale
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+components:
+  securitySchemes:
+    ApiKeyAuth:
+      type: apiKey
+      in: header
+      name: X-API-Key
+      description: |
+        The caller's API key. It identifies the owner of links and is
+        rate-limited separately from other keys.
+
+  parameters:
+    Code:
+      name: code
+      in: path
+      required: true
+      description: |
+        The link's code, which is case-sensitive. A value that does not match the
+        pattern cannot be a code and gets 404, not 400.
+      schema:
+        $ref: '#/components/schemas/Code'
+      example: '1000'
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: false
+      description: |
+        A unique value chosen by the client, such as a UUID, that makes a create
+        safe to retry. Keys are scoped to the API key and remembered for 24 hours
+        by default.
+
+        - Same key and body: the original status and body are returned, even if
+          the link has since expired or been deleted.
+        - Same key, different body: 422.
+        - Same key while the first request is in progress: the first one's
+          result, or 409.
+
+        Only successful creates (200 and 201) are remembered. After a failed
+        create, the same key can be sent with a corrected body.
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 255
+        pattern: '^[ -~]{1,255}$'
+      example: 7f3c1b1e-52a4-4a0e-9c1d-0d3f6b8e2a11
+    RequestId:
+      name: X-Request-Id
+      in: header
+      required: false
+      description: |
+        An optional request id for correlating logs. It is reused if it matches
+        the pattern. Otherwise it is ignored and a new id is generated; it never
+        causes an error.
+      schema:
+        $ref: '#/components/schemas/RequestId'
+
+  headers:
+    X-Request-Id:
+      description: |
+        The id of this request, for correlating with service logs. It is the
+        caller's own `X-Request-Id` if that was acceptable, or a generated one.
+      required: true
+      schema:
+        $ref: '#/components/schemas/RequestId'
+    Retry-After:
+      description: The number of seconds to wait before trying again.
+      required: true
+      schema:
+        type: integer
+        minimum: 1
+      example: 5
+
+  schemas:
+    Code:
+      type: string
+      description: |
+        A short code: either a custom alias or a generated base62 value of at
+        least four characters. Case-sensitive.
+      minLength: 3
+      maxLength: 32
+      pattern: '^[A-Za-z0-9_-]{3,32}$'
+      examples:
+        - '1000'
+
+    RequestId:
+      type: string
+      minLength: 1
+      maxLength: 64
+      pattern: '^[A-Za-z0-9._-]{1,64}$'
+      examples:
+        - 0b9f6a52-6a0c-4f0e-8f5b-3f1f6b0f7c1d
+
+    LongUrl:
+      type: string
+      format: uri
+      description: An absolute `http` or `https` URL in printable ASCII.
+      maxLength: 2048
+      pattern: '^[Hh][Tt][Tt][Pp][Ss]?://[!-~]+$'
+      examples:
+        - https://example.com/articles/42?ref=newsletter
+
+    UtcDate:
+      type: string
+      format: date
+      description: An ISO 8601 calendar date (`YYYY-MM-DD`), in UTC.
+      minLength: 10
+      maxLength: 10
+      pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'
+
+    CreateLinkRequest:
+      type: object
+      description: Unknown properties are ignored.
+      required:
+        - url
+      properties:
+        url:
+          allOf:
+            - $ref: '#/components/schemas/LongUrl'
+          description: |
+            The long URL to shorten, at most 2,048 characters. Non-ASCII
+            characters must already be percent-encoded, or punycode in the host.
+
+            Beyond the pattern, the URL is rejected with 400 if it:
+
+            - has no host or an invalid port
+            - contains user information (`user@host` or `user:pass@host`)
+            - has a percent sign in the host
+            - points to this service's own public host, ignoring case and port
+
+            The service never fetches the URL or checks that it is reachable.
+        alias:
+          type:
+            - string
+            - 'null'
+          description: |
+            A custom code, used exactly as given. Absent or `null` means that a
+            code is generated.
+
+            These reserved words are rejected with 400, ignoring case: `api`,
+            `actuator`, `health`, `metrics`, `docs`, `swagger-ui`, `v3`,
+            `static`, `admin`, `login`, `error`, `webjars`.
+          minLength: 3
+          maxLength: 32
+          pattern: '^[A-Za-z0-9_-]{3,32}$'
+          examples:
+            - spring-sale
+        expiresAt:
+          type:
+            - string
+            - 'null'
+          format: date-time
+          description: |
+            When the link expires. It must be in the future and include a UTC
+            offset (`Z` or, for example, `+02:00`). Absent or `null` means the
+            configured default expiry, or no expiry if there is no default.
+          examples:
+            - '2030-04-01T00:00:00Z'
+
+    Link:
+      type: object
+      required:
+        - code
+        - shortUrl
+        - url
+        - createdAt
+        - expiresAt
+      properties:
+        code:
+          $ref: '#/components/schemas/Code'
+        shortUrl:
+          type: string
+          format: uri
+          description: |
+            The configured public base URL followed by `/` and the code. It never
+            depends on the request's `Host` header.
+          examples:
+            - http://localhost:8080/1000
+        url:
+          allOf:
+            - $ref: '#/components/schemas/LongUrl'
+          description: |
+            The long URL exactly as submitted when the link was created,
+            including any fragment.
+        createdAt:
+          type: string
+          format: date-time
+          description: When the link was created, in UTC.
+          examples:
+            - '2030-01-15T09:30:00.123456Z'
+        expiresAt:
+          type:
+            - string
+            - 'null'
+          format: date-time
+          description: When the link expires, in UTC, or `null` if it never expires.
+          examples:
+            - '2030-04-01T00:00:00Z'
+
+    LinkDetails:
+      description: A link with its current status.
+      allOf:
+        - $ref: '#/components/schemas/Link'
+        - type: object
+          required:
+            - status
+          properties:
+            status:
+              $ref: '#/components/schemas/LinkStatus'
+
+    LinkStatus:
+      type: string
+      description: |
+        The link's state when the response was produced:
+
+        - `active`: it redirects.
+        - `expired`: its `expiresAt` has been reached.
+        - `deleted`: its owner deleted it. This takes precedence over `expired`.
+      enum:
+        - active
+        - expired
+        - deleted
+
+    LinkStats:
+      type: object
+      required:
+        - code
+        - from
+        - to
+        - totalClicks
+        - uniqueVisitors
+        - clicksPerDay
+        - topReferrers
+        - directClicks
+      properties:
+        code:
+          $ref: '#/components/schemas/Code'
+        from:
+          allOf:
+            - $ref: '#/components/schemas/UtcDate'
+          description: First day of the period used, inclusive.
+        to:
+          allOf:
+            - $ref: '#/components/schemas/UtcDate'
+          description: Last day of the period used, inclusive.
+        totalClicks:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Clicks in the period. Equals the sum of `clicksPerDay`.
+        uniqueVisitors:
+          type: integer
+          format: int64
+          minimum: 0
+          description: |
+            Distinct visitors over the whole period, not the sum of daily counts.
+            This is an estimate based on a salted hash of IP and user agent.
+        clicksPerDay:
+          type: array
+          description: |
+            One entry for every day in the period, in date order, including days
+            with no clicks.
+          minItems: 1
+          maxItems: 366
+          items:
+            $ref: '#/components/schemas/DailyClicks'
+        topReferrers:
+          type: array
+          description: |
+            Up to 10 referrer hosts, highest count first. Clicks without a
+            referrer are not listed here; see `directClicks`.
+          maxItems: 10
+          items:
+            $ref: '#/components/schemas/ReferrerClicks'
+        directClicks:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Clicks in the period that had no referrer.
+
+    DailyClicks:
+      type: object
+      required:
+        - date
+        - clicks
+      properties:
+        date:
+          $ref: '#/components/schemas/UtcDate'
+        clicks:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Clicks on that UTC day.
+
+    ReferrerClicks:
+      type: object
+      required:
+        - host
+        - clicks
+      properties:
+        host:
+          type: string
+          minLength: 1
+          maxLength: 255
+          description: The referrer's host. Its path and query are never stored.
+          examples:
+            - news.example.org
+        clicks:
+          type: integer
+          format: int64
+          minimum: 1
+          description: Clicks from that host in the period.
+
+    Problem:
+      type: object
+      description: An RFC 9457 problem detail.
+      required:
+        - type
+        - title
+        - status
+        - detail
+        - instance
+      properties:
+        type:
+          type: string
+          format: uri
+          description: Identifies the kind of problem. Stable across releases.
+          enum:
+            - urn:shortener:problem:validation-error
+            - urn:shortener:problem:malformed-request
+            - urn:shortener:problem:unauthorized
+            - urn:shortener:problem:not-found
+            - urn:shortener:problem:link-not-found
+            - urn:shortener:problem:method-not-allowed
+            - urn:shortener:problem:not-acceptable
+            - urn:shortener:problem:alias-taken
+            - urn:shortener:problem:idempotency-in-progress
+            - urn:shortener:problem:link-gone
+            - urn:shortener:problem:content-too-large
+            - urn:shortener:problem:unsupported-media-type
+            - urn:shortener:problem:idempotency-key-reused
+            - urn:shortener:problem:rate-limited
+            - urn:shortener:problem:internal-error
+            - urn:shortener:problem:service-unavailable
+        title:
+          type: string
+          minLength: 1
+          description: A short summary of the kind of problem.
+        status:
+          type: integer
+          minimum: 400
+          maximum: 599
+          description: The HTTP status code of the response.
+        detail:
+          type: string
+          minLength: 1
+          description: An explanation of this occurrence.
+        instance:
+          type: string
+          format: uri-reference
+          description: The path of the request, without its query string.
+
+    ValidationProblem:
+      description: A problem detail that names each invalid field or parameter.
+      allOf:
+        - $ref: '#/components/schemas/Problem'
+        - type: object
+          required:
+            - errors
+          properties:
+            type:
+              const: urn:shortener:problem:validation-error
+            status:
+              const: 400
+            errors:
+              type: array
+              description: The invalid values found.
+              minItems: 1
+              items:
+                $ref: '#/components/schemas/FieldError'
+
+    MalformedRequestProblem:
+      description: A problem detail for a request that could not be read.
+      allOf:
+        - $ref: '#/components/schemas/Problem'
+        - type: object
+          properties:
+            type:
+              const: urn:shortener:problem:malformed-request
+            status:
+              const: 400
+
+    FieldError:
+      type: object
+      required:
+        - field
+        - message
+      properties:
+        field:
+          type: string
+          minLength: 1
+          description: The name of the invalid body field, query parameter or header.
+          examples:
+            - url
+        message:
+          type: string
+          minLength: 1
+          description: Why the value is invalid.
+          examples:
+            - must use the http or https scheme
+
+  examples:
+    GeneratedLink:
+      summary: Link with a generated code that never expires
+      value:
+        code: '1000'
+        shortUrl: http://localhost:8080/1000
+        url: https://example.com/articles/42?ref=newsletter
+        createdAt: '2030-01-15T09:30:00.123456Z'
+        expiresAt: null
+    AliasLink:
+      summary: Link with a custom alias and an expiry
+      value:
+        code: spring-sale
+        shortUrl: http://localhost:8080/spring-sale
+        url: https://example.com/spring-sale
+        createdAt: '2030-01-15T09:30:00.123456Z'
+        expiresAt: '2030-04-01T00:00:00Z'
+
+  responses:
+    Unauthorized:
+      description: |
+        The `X-API-Key` header is missing or its key is invalid or revoked. The
+        response is the same whether or not the requested code exists.
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/X-Request-Id'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          examples:
+            unauthorized:
+              value:
+                type: urn:shortener:problem:unauthorized
+                title: Unauthorized
+                status: 401
+                detail: A valid API key is required in the X-API-Key header.
+                instance: /api/v1/links
+    ManagedLinkNotFound:
+      description: |
+        The code does not exist, or the link belongs to another API key. The two
+        cases cannot be told apart from the response.
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/X-Request-Id'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          examples:
+            linkNotFound:
+              value:
+                type: urn:shortener:problem:link-not-found
+                title: Link not found
+                status: 404
+                detail: No link was found for this code.
+                instance: /api/v1/links/unknown-code
+    NotAcceptable:
+      description: The request's `Accept` header does not allow `application/json`.
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/X-Request-Id'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          examples:
+            notAcceptable:
+              value:
+                type: urn:shortener:problem:not-acceptable
+                title: Not acceptable
+                status: 406
+                detail: This resource is only available as application/json.
+                instance: /api/v1/links
+    TooManyRequests:
+      description: |
+        The rate limit was exceeded. Management operations are limited per API
+        key (100 requests per minute by default), and redirects per client IP
+        (300 per minute by default).
+      headers:
+        Retry-After:
+          $ref: '#/components/headers/Retry-After'
+        X-Request-Id:
+          $ref: '#/components/headers/X-Request-Id'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          examples:
+            rateLimited:
+              value:
+                type: urn:shortener:problem:rate-limited
+                title: Too many requests
+                status: 429
+                detail: The rate limit was exceeded. Try again later.
+                instance: /api/v1/links
+    InternalServerError:
+      description: An unexpected error occurred. The response reveals no internal details.
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/X-Request-Id'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          examples:
+            internalError:
+              value:
+                type: urn:shortener:problem:internal-error
+                title: Internal server error
+                status: 500
+                detail: An unexpected error occurred.
+                instance: /api/v1/links
+    ServiceUnavailable:
+      description: |
+        The database is unavailable or too slow, or too many statistics requests
+        are running. During a database outage, management operations return 503
+        rather than 401, because authentication also needs the database.
+      headers:
+        Retry-After:
+          $ref: '#/components/headers/Retry-After'
+        X-Request-Id:
+          $ref: '#/components/headers/X-Request-Id'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          examples:
+            serviceUnavailable:
+              value:
+                type: urn:shortener:problem:service-unavailable
+                title: Service unavailable
+                status: 503
+                detail: The service is temporarily unavailable. Try again later.
+                instance: /api/v1/links
