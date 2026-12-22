@@ -1,0 +1,98 @@
+# Every value can be overridden through the environment. Values without a default
+# (public base URL, database credentials, visitor-hash salt) must be provided:
+# the service refuses to start without them.
+shortener:
+  public-base-url: ${SHORTENER_PUBLIC_BASE_URL:}
+  visitor-hash-salt: ${SHORTENER_VISITOR_HASH_SALT:}
+  # Comma-separated name:key entries.
+  api-keys: ${SHORTENER_API_KEYS:}
+  # For example 90d. Empty means that links never expire by default.
+  default-link-expiry: ${SHORTENER_DEFAULT_LINK_EXPIRY:}
+  idempotency-retention: ${SHORTENER_IDEMPOTENCY_RETENTION:24h}
+  request-body-limit: ${SHORTENER_REQUEST_BODY_LIMIT:16KB}
+  # Comma-separated addresses or CIDR ranges whose X-Forwarded-For is believed.
+  trusted-proxies: ${SHORTENER_TRUSTED_PROXIES:}
+  create:
+    transaction-timeout: ${SHORTENER_CREATE_TRANSACTION_TIMEOUT:5s}
+    # Keeps creates that wait on one lock from using the connections redirects need.
+    max-concurrent: ${SHORTENER_CREATE_MAX_CONCURRENT:10}
+  rate-limit:
+    api-key-per-minute: ${SHORTENER_API_KEY_LIMIT:100}
+    redirect-per-minute: ${SHORTENER_REDIRECT_LIMIT:300}
+    max-client-buckets: ${SHORTENER_MAX_CLIENT_BUCKETS:100000}
+  database:
+    url: ${SHORTENER_DB_URL:}
+    username: ${SHORTENER_DB_USERNAME:}
+    password: ${SHORTENER_DB_PASSWORD:}
+    pool-size: ${SHORTENER_DB_POOL_SIZE:20}
+    pool-timeout: ${SHORTENER_DB_POOL_TIMEOUT:1s}
+    connect-timeout: ${SHORTENER_DB_CONNECT_TIMEOUT:2s}
+    socket-timeout: ${SHORTENER_DB_SOCKET_TIMEOUT:10s}
+    query-timeout: ${SHORTENER_DB_QUERY_TIMEOUT:2s}
+
+server:
+  port: ${SERVER_PORT:8080}
+  shutdown: graceful
+  # ClientIpResolver handles forwarded headers. Tomcat's own handling trusts
+  # private address ranges by default.
+  forward-headers-strategy: none
+  tomcat:
+    connection-timeout: ${SHORTENER_HTTP_CONNECTION_TIMEOUT:10s}
+    accesslog:
+      enabled: false
+
+spring:
+  application:
+    name: url-shortener
+  autoconfigure:
+    # Only API keys authenticate, so no default user or generated password.
+    exclude: org.springframework.boot.security.autoconfigure.UserDetailsServiceAutoConfiguration
+  jdbc:
+    template:
+      query-timeout: ${shortener.database.query-timeout}
+  lifecycle:
+    timeout-per-shutdown-phase: 35s
+  threads:
+    virtual:
+      enabled: true
+  web:
+    resources:
+      add-mappings: false
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,prometheus
+      discovery:
+        enabled: false
+  endpoint:
+    health:
+      show-details: never
+      show-components: never
+      probes:
+        enabled: true
+      group:
+        liveness:
+          include: livenessState
+        readiness:
+          include: readinessState,db
+  health:
+    diskspace:
+      enabled: false
+
+springdoc:
+  api-docs:
+    version: openapi_3_1
+  override-with-generic-response: false
+  default-produces-media-type: application/json
+
+logging:
+  structured:
+    format:
+      console: ecs
+  level:
+    # At INFO these quote malformed request lines and headers, which can hold
+    # API keys and the query strings of URLs.
+    org.apache.coyote: WARN
+    org.apache.tomcat.util.http: WARN
