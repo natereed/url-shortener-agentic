@@ -31,7 +31,10 @@ class IdempotencyRepository {
 
     Optional<StoredResponse> find(long ownerId, String key, Instant now) {
         return jdbc.sql("""
-                        SELECT request_hash, idle_expiry_days, response_status, response_body FROM idempotency_keys
+                        SELECT request_hash,
+                               CASE WHEN idle_expiry_days_valid_for = expires_at THEN idle_expiry_days END,
+                               response_status, response_body
+                        FROM idempotency_keys
                         WHERE api_key_id = :owner AND idempotency_key = :key AND expires_at > :now
                         """)
                 .param("owner", ownerId)
@@ -42,16 +45,20 @@ class IdempotencyRepository {
                 .optional();
     }
 
-    /** Stores a response, replacing an expired record for the same key. */
+    /**
+     * Stores a response, replacing an expired record for the same key. Version 1.0 does the same without
+     * touching the idle expiry columns, so {@link #find} ignores a value that belongs to an earlier record.
+     */
     void save(long ownerId, String key, StoredResponse response, Instant expiresAt) {
         jdbc.sql("""
                         INSERT INTO idempotency_keys
-                            (api_key_id, idempotency_key, request_hash, idle_expiry_days, response_status, response_body,
-                             expires_at)
-                        VALUES (:owner, :key, :hash, :idleDays, :status, :body, :expires)
+                            (api_key_id, idempotency_key, request_hash, idle_expiry_days, idle_expiry_days_valid_for,
+                             response_status, response_body, expires_at)
+                        VALUES (:owner, :key, :hash, :idleDays, :expires, :status, :body, :expires)
                         ON CONFLICT (api_key_id, idempotency_key) DO UPDATE SET
                             request_hash = EXCLUDED.request_hash,
                             idle_expiry_days = EXCLUDED.idle_expiry_days,
+                            idle_expiry_days_valid_for = EXCLUDED.idle_expiry_days_valid_for,
                             response_status = EXCLUDED.response_status,
                             response_body = EXCLUDED.response_body,
                             expires_at = EXCLUDED.expires_at

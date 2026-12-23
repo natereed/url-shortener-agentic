@@ -6,10 +6,15 @@
 SET LOCAL lock_timeout = '2s';
 
 -- Before links, in the order in which a create uses the two tables, so that they cannot deadlock.
-ALTER TABLE idempotency_keys ADD COLUMN idle_expiry_days smallint;
+ALTER TABLE idempotency_keys
+    ADD COLUMN idle_expiry_days smallint,
+    ADD COLUMN idle_expiry_days_valid_for timestamptz;
 
 COMMENT ON COLUMN idempotency_keys.idle_expiry_days IS
-    'The submitted idleExpiryDays, or 0 for none. Null if version 1.0, which ignored it, wrote the record.';
+    'The submitted idleExpiryDays, or 0 for none. Only counts if idle_expiry_days_valid_for equals expires_at.';
+COMMENT ON COLUMN idempotency_keys.idle_expiry_days_valid_for IS
+    'The expires_at of the record that idle_expiry_days belongs to. Version 1.0 sets neither column, but '
+    'changes expires_at when it replaces an expired record, so a value left over from that record does not count.';
 
 -- NOT VALID skips checking the existing rows, which are all null. New values are checked.
 ALTER TABLE links
