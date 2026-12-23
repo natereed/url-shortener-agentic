@@ -141,7 +141,8 @@ public class LinkService {
                     .orElseThrow(() -> new LinkException(Reason.ALIAS_TAKEN));
         } else {
             links.lockDuplicates(owner.id(), urlHash);
-            existing = links.findActiveDuplicate(owner.id(), urlHash, now).orElse(null);
+            existing = links.findActiveDuplicate(owner.id(), urlHash, request.checkedUrl().fragment(), now)
+                    .orElse(null);
             if (existing == null) {
                 created = insertWithNextCode(owner, request, urlHash, now);
             }

@@ -15,6 +15,20 @@ class LinkRepository {
 
     private static final String COLUMNS = "id, code, url, created_at, expires_at, deleted_at";
 
+    /**
+     * The hash leaves out the fragment, in version 1.0's rows too, so the fragment is read from the URL.
+     * Its expression must stay the same as in links_dedupe_fragment_idx, or the index is not used.
+     */
+    static final String FIND_ACTIVE_DUPLICATE = "SELECT " + COLUMNS + """
+             FROM links
+            WHERE api_key_id = :owner AND normalized_url_hash = :hash
+              AND (CASE WHEN strpos(url, '#') > 0 THEN substr(url, strpos(url, '#')) ELSE '' END)
+                  COLLATE "C" = :fragment
+              AND NOT custom_alias AND deleted_at IS NULL
+              AND (expires_at IS NULL OR expires_at > :now)
+            ORDER BY id LIMIT 1
+            """;
+
     private final JdbcClient jdbc;
 
     LinkRepository(JdbcClient jdbc) {
@@ -36,16 +50,11 @@ class LinkRepository {
                 .optional();
     }
 
-    Optional<Link> findActiveDuplicate(long ownerId, byte[] normalizedUrlHash, Instant now) {
-        return jdbc.sql("SELECT " + COLUMNS + """
-                         FROM links
-                        WHERE api_key_id = :owner AND normalized_url_hash = :hash
-                          AND NOT custom_alias AND deleted_at IS NULL
-                          AND (expires_at IS NULL OR expires_at > :now)
-                        ORDER BY id LIMIT 1
-                        """)
+    Optional<Link> findActiveDuplicate(long ownerId, byte[] normalizedUrlHash, String fragment, Instant now) {
+        return jdbc.sql(FIND_ACTIVE_DUPLICATE)
                 .param("owner", ownerId)
                 .param("hash", normalizedUrlHash)
+                .param("fragment", fragment)
                 .param("now", utc(now))
                 .query(LinkRepository::map)
                 .optional();
@@ -83,7 +92,10 @@ class LinkRepository {
                 .update() == 1;
     }
 
-    /** Serializes duplicate checks for one owner and URL until the transaction ends. */
+    /**
+     * Serializes duplicate checks for one owner and URL until the transaction ends. The fragment
+     * is left out, so that version 1.0 instances take the same lock.
+     */
     void lockDuplicates(long ownerId, byte[] normalizedUrlHash) {
         long id = Hashes.lockId("duplicate", Long.toString(ownerId),
                 HexFormat.of().formatHex(normalizedUrlHash));

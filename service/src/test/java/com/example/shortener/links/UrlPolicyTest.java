@@ -34,6 +34,15 @@ class UrlPolicyTest {
     }
 
     @ParameterizedTest
+    @CsvSource(delimiter = ' ', value = {
+        "https://example.com/a ''", "https://example.com/a# #", "HTTPS://Example.COM/a#Part%2f1 #Part%2f1",
+        "https://example.com#b #b", "https://example.com?x=1#y?z #y?z"})
+    @DisplayName("CR-3: returns the fragment exactly as submitted")
+    void returnsFragment(String url, String fragment) throws InvalidUrlException {
+        assertThat(policy.check(url).fragment()).isEqualTo(fragment);
+    }
+
+    @ParameterizedTest
     @ValueSource(strings = {"javascript:alert(1)", "data:text/html,x", "file:///etc/passwd", "ftp://example.com/",
         "example.com", "//example.com/", "", "http", "mailto:a@example.com"})
     @DisplayName("FR-12, M-1: only absolute http and https URLs are valid")
