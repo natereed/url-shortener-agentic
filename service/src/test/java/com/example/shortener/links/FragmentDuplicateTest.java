@@ -53,7 +53,7 @@ class FragmentDuplicateTest extends IntegrationTest {
     }
 
     @Test
-    @DisplayName("CR-1: with 10,000 fragments of one page, the duplicate check searches the index for the fragment")
+    @DisplayName("CR-1, R-2: with 10,000 fragments of one page, the duplicate check searches the index for the fragment")
     void usesTheFragmentIndex() {
         String page = uniqueUrl();
         byte[] hash = Hashes.sha256(page);

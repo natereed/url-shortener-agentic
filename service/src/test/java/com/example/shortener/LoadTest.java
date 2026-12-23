@@ -40,9 +40,10 @@ class LoadTest extends IntegrationTest {
                 POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
                 Statement statement = connection.createStatement()) {
             statement.execute("""
-                    INSERT INTO links (code, api_key_id, url, normalized_url_hash, custom_alias, created_at)
+                    INSERT INTO links (code, api_key_id, url, normalized_url_hash, custom_alias, created_at,
+                                       idle_expiry_days)
                     SELECT 'load-' || n, (SELECT id FROM api_keys WHERE name = 'alice'), 'https://example.com/' || n,
-                           sha256(('load' || n)::bytea), false, now()
+                           sha256(('load' || n)::bytea), false, now(), CASE WHEN n %% 2 = 0 THEN 30 END
                     FROM generate_series(1, %d) n
                     ON CONFLICT DO NOTHING
                     """.formatted(LINKS));
@@ -63,14 +64,41 @@ class LoadTest extends IntegrationTest {
     @Test
     @DisplayName("NFR-20, NFR-23: 500 redirects per second with p95 of 50 ms and p99 of 100 ms, and clicks stored in 5 s")
     void redirects() throws Exception {
-        IntConsumer redirect = i -> assertThat(get("/load-" + (1 + i * 7919L % LINKS)).statusCode()).isEqualTo(302);
+        // Odd codes, which have no idle expiry.
+        measureRedirects(i -> assertThat(get("/load-" + (1 + i * 7918L % LINKS)).statusCode()).isEqualTo(302));
+    }
+
+    @Test
+    @DisplayName("CR-33, CR-35, CR-47, R-11: NFR-20's targets hold when every redirect is a visit to an idle link")
+    void idleRedirects() throws Exception {
+        // Half of the redirects follow ten busy links. The rest each follow a different one.
+        measureRedirects(i -> assertThat(get("/load-" + (i % 2 == 0 ? 2 + i % 20 : 100 + i * 118L % 900_000))
+                .statusCode()).isEqualTo(302));
+        Instant end = Instant.now();
+        while (!metric("shortener_visits_waiting").equals("0.0")) {
+            assertThat(Instant.now()).as("all visits stored in 5 s").isBefore(end.plusSeconds(5));
+            Thread.sleep(50);
+        }
+        assertThat(jdbc.sql("SELECT count(*) FROM links WHERE last_visited_at IS NOT NULL").query(Long.class).single())
+                .isGreaterThan(3_700);
+        assertThat(metric("shortener_visits_rejected_total")).isEqualTo("0.0");
+        System.out.println("Visits stored: " + metric("shortener_visits_stored_total"));
+    }
+
+    private String metric(String name) {
+        return get("/actuator/prometheus").body().lines().filter(line -> line.startsWith(name + " "))
+                .findFirst().orElseThrow().substring(name.length() + 1);
+    }
+
+    private void measureRedirects(IntConsumer redirect) throws Exception {
+        long before = clickCount();
         run(500, 2, redirect);
         List<Double> millis = run(500, 15, redirect);
         Instant end = Instant.now();
-        while (clickCount() < CLICKS + 17 * 500 && Instant.now().isBefore(end.plusSeconds(5))) {
+        while (clickCount() < before + 17 * 500 && Instant.now().isBefore(end.plusSeconds(5))) {
             Thread.sleep(50);
         }
-        assertThat(clickCount()).isEqualTo(CLICKS + 17 * 500);
+        assertThat(clickCount()).isEqualTo(before + 17 * 500);
         assertThat(percentile(millis, 95)).isLessThanOrEqualTo(50);
         assertThat(percentile(millis, 99)).isLessThanOrEqualTo(100);
     }

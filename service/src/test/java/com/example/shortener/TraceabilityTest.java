@@ -22,10 +22,12 @@ class TraceabilityTest {
 
     private static final int REQUIREMENTS = 56;
     private static final int MITIGATIONS = 66;
-    private static final Pattern ID = Pattern.compile("\\b(?:FR|M)-\\d+\\b");
+    private static final int CHANGE_REQUIREMENTS = 50;
+    private static final int CHANGE_RISKS = 14;
+    private static final Pattern ID = Pattern.compile("\\b(?:FR|M|CR|R)-\\d+\\b");
 
     @Test
-    @DisplayName("NFR-31: every functional requirement and mitigation is named by a test, and no test is switched off")
+    @DisplayName("CR-46, NFR-31: every requirement, mitigation, change requirement and change risk is named by a test, and no test is switched off")
     void everyIdIsNamed() throws IOException {
         Set<String> named = new TreeSet<>();
         try (Stream<Path> files = Files.walk(Path.of("src/test/java"))) {
@@ -43,6 +45,9 @@ class TraceabilityTest {
         List<String> expected = new ArrayList<>();
         IntStream.rangeClosed(1, REQUIREMENTS).forEach(id -> expected.add("FR-" + id));
         IntStream.rangeClosed(1, MITIGATIONS).forEach(id -> expected.add("M-" + id));
+        // CR-46 is this test.
+        IntStream.rangeClosed(1, CHANGE_REQUIREMENTS).filter(id -> id != 46).forEach(id -> expected.add("CR-" + id));
+        IntStream.rangeClosed(1, CHANGE_RISKS).forEach(id -> expected.add("R-" + id));
         assertThat(named).containsExactlyInAnyOrderElementsOf(expected);
     }
 }
