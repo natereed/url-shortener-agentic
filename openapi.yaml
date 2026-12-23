@@ -1,11 +1,13 @@
 openapi: 3.1.0
 info:
   title: URL Shortener API
-  version: 1.1.0
+  version: 1.2.0
   summary: Create short links, redirect visitors and report click analytics.
   description: |
     Management operations live under `/api/v1` and require an API key in the
-    `X-API-Key` header. The redirect, `GET /{code}`, is public.
+    `X-API-Key` header. The redirect, `GET /{code}`, is public. Operator
+    operations live under `/api/v1/operator` and require an operator key in the
+    `X-Operator-Key` header instead.
 
     **Ownership.** A link belongs to the API key that created it. For any other
     key, the link behaves exactly as if it did not exist (404, never 403).
@@ -24,6 +26,20 @@ info:
     visit in the last moments of the grace period may not count. The grace
     period does not apply to `expiresAt`.
 
+    **Blocked links.** An operator of the service can block a link that you own,
+    or everything your API key has created or creates later. A blocked link does
+    not redirect: its short URL returns the same 410 as an expired or deleted
+    link. Its owner sees the `status` value `blocked` in the link's details, and
+    can still read its details and statistics and delete it. A blocked API key
+    still authenticates and can create links, but they are blocked from the
+    start.
+
+    An operator can also remove a block. The link then redirects again, unless
+    its `expiresAt` has passed, it had already expired when it was blocked, or
+    its owner deleted it. Time spent blocked never makes a link expire through
+    lack of use: when the last block on an unexpired link with idle expiry is
+    removed, its idle period starts again in full.
+
     **Times.** Response timestamps are ISO 8601 in UTC. Days in statistics are
     UTC days.
 
@@ -31,7 +47,7 @@ info:
     `application/problem+json`, whatever the request's `Accept` header. The
     `type` member is the stable identifier for clients to act on; `title` and
     `detail` are for people and may change. Errors never contain API keys,
-    stack traces, SQL or internal class names.
+    operator keys, stack traces, SQL or internal class names.
 
     **Requests that match no operation.** These also get problem details: 400
     (`malformed-request`) if the HTTP request itself is invalid, 404
@@ -47,6 +63,12 @@ tags:
     description: Click analytics for a link. Requires an API key.
   - name: Redirects
     description: Public redirects from short codes to long URLs.
+  - name: Operators
+    description: |
+      Block and unblock links and API keys, and look up their blocks. Requires an
+      operator key. An API key does not work here, and an operator key does not
+      work on any other operation. If the service has no operator key configured,
+      every one of these operations returns 401.
 
 paths:
   /api/v1/links:
@@ -67,10 +89,18 @@ paths:
         `idleExpiryDays`, or omits them. Links of other keys, links with an
         alias, and expired or deleted links never match.
 
+        A blocked link matches in the same way if it would be active without the
+        block. It is returned with 200 and stays blocked, so repeating a create
+        does not get round a block.
+
         For this comparison only, the scheme and host are lower-cased and a
         default port is removed. The path, query and fragment are compared
         unchanged, so URLs that differ only in their fragment get different
         links. An empty fragment (`#` at the end) differs from no fragment.
+
+        **Blocked API keys.** A create by a blocked key is answered as usual, but
+        the link is blocked from the start. This response does not show it; the
+        `status` in the link's details does.
 
         **Safe retries.** Send an `Idempotency-Key` to retry without creating a
         second link. See that header's description.
@@ -104,9 +134,9 @@ paths:
       responses:
         '200':
           description: |
-            An existing active link for the same normalized URL. Nothing was
-            created. An idempotent replay of a request that originally returned
-            200 also returns 200.
+            An existing active or blocked link for the same normalized URL.
+            Nothing was created. An idempotent replay of a request that
+            originally returned 200 also returns 200.
           headers:
             X-Request-Id:
               $ref: '#/components/headers/X-Request-Id'
@@ -179,8 +209,8 @@ paths:
             One of two conflicts, told apart by `type`:
 
             - `alias-taken`: the alias is already the code of a link, possibly
-              an expired or deleted one. Codes are never released, so choose
-              another alias.
+              an expired, blocked or deleted one. Codes are never released, so
+              choose another alias.
             - `idempotency-in-progress`: a request with the same
               `Idempotency-Key` is still being processed. Retry shortly with the
               same key and body.
@@ -278,7 +308,7 @@ paths:
         - Links
       summary: Get a link's details
       description: |
-        Returns the link to its owner. Expired and deleted links remain
+        Returns the link to its owner. Expired, blocked and deleted links remain
         readable, and `status` shows which state the link is in.
 
         For a link with idle expiry, the response also shows `idleExpiryDays`
@@ -326,6 +356,15 @@ paths:
                     idleExpiryDays: 30
                     idleExpiresAt: '2030-03-03T12:00:00Z'
                     status: active
+                blockedLink:
+                  summary: Link blocked by an operator
+                  value:
+                    code: '1002'
+                    shortUrl: http://localhost:8080/1002
+                    url: https://example.com/offers
+                    createdAt: '2030-01-15T09:30:00.123456Z'
+                    expiresAt: null
+                    status: blocked
         '400':
           $ref: '#/components/responses/MalformedPath'
         '401':
@@ -384,7 +423,7 @@ paths:
       description: |
         Returns click statistics for a period of whole UTC days. Every figure is
         limited to that period. Statistics stay available after the link expires
-        or is deleted.
+        or is blocked or deleted.
 
         | Given | Period |
         |---|---|
@@ -500,6 +539,333 @@ paths:
         '503':
           $ref: '#/components/responses/ServiceUnavailable'
 
+  /api/v1/operator/links:
+    parameters:
+      - $ref: '#/components/parameters/RequestId'
+    get:
+      operationId: getLinkBlocks
+      tags:
+        - Operators
+      summary: Look up a link's blocks
+      description: |
+        Shows whether a link is blocked, whether the block is on the link, on
+        its owning API key or on both, and the link's block records. It works for
+        any existing link, whichever key owns it and whatever its status.
+      security:
+        - OperatorKeyAuth: []
+      parameters:
+        - name: code
+          in: query
+          required: true
+          description: |
+            The link's code, which is case-sensitive. A missing or empty value
+            gets 400. Any other value that does not match the pattern cannot be a
+            code and gets 404.
+          schema:
+            $ref: '#/components/schemas/Code'
+          example: '1002'
+      responses:
+        '200':
+          description: The link's blocks and records.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/X-Request-Id'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LinkBlocks'
+              examples:
+                blockedLink:
+                  $ref: '#/components/examples/BlockedLinkBlocks'
+                neverBlocked:
+                  $ref: '#/components/examples/NeverBlockedLinkBlocks'
+        '400':
+          $ref: '#/components/responses/InvalidOperatorLookup'
+        '401':
+          $ref: '#/components/responses/OperatorUnauthorized'
+        '404':
+          $ref: '#/components/responses/OperatorLinkNotFound'
+        '406':
+          $ref: '#/components/responses/NotAcceptable'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/OperatorServiceUnavailable'
+
+  /api/v1/operator/links/block:
+    parameters:
+      - $ref: '#/components/parameters/RequestId'
+    post:
+      operationId: blockLink
+      tags:
+        - Operators
+      summary: Block a link
+      description: |
+        Blocks one existing link, whichever API key owns it and whatever its
+        status. Its short URL then returns 410.
+
+        The block covers this link only. Another link to the same URL is not
+        affected, and the URL can be shortened again with an alias or by another
+        key. To stop everything a key creates, block the key.
+
+        Blocking a link that already has a link block succeeds and is recorded,
+        but changes nothing else.
+      security:
+        - OperatorKeyAuth: []
+      requestBody:
+        $ref: '#/components/requestBodies/LinkBlockAction'
+      responses:
+        '200':
+          description: |
+            The block is confirmed: it is recorded and in force on every instance
+            that runs version 1.2 or later. No request for the link that such an
+            instance receives from now on gets a 302. A request already in
+            progress may still get one.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/X-Request-Id'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LinkBlocks'
+              examples:
+                blockedLink:
+                  $ref: '#/components/examples/BlockedLinkBlocks'
+        '400':
+          $ref: '#/components/responses/InvalidOperatorAction'
+        '401':
+          $ref: '#/components/responses/OperatorUnauthorized'
+        '404':
+          $ref: '#/components/responses/OperatorLinkNotFound'
+        '406':
+          $ref: '#/components/responses/NotAcceptable'
+        '413':
+          $ref: '#/components/responses/OperatorContentTooLarge'
+        '415':
+          $ref: '#/components/responses/OperatorUnsupportedMediaType'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/OperatorServiceUnavailable'
+
+  /api/v1/operator/links/unblock:
+    parameters:
+      - $ref: '#/components/parameters/RequestId'
+    post:
+      operationId: unblockLink
+      tags:
+        - Operators
+      summary: Remove the block on a link
+      description: |
+        Removes the link block. If the owning API key is also blocked, the link
+        stays blocked until that block is removed too.
+
+        With no block left, the link redirects again unless its `expiresAt` has
+        passed, it had already expired when it was blocked, or its owner deleted
+        it. The idle period of an unexpired link with idle expiry starts again in
+        full. The `status` in the response shows the result.
+
+        Unblocking a link that has no link block succeeds and is recorded, but
+        changes nothing else and does not restart an idle period.
+      security:
+        - OperatorKeyAuth: []
+      requestBody:
+        $ref: '#/components/requestBodies/LinkBlockAction'
+      responses:
+        '200':
+          description: The link has no link block, and the action is recorded.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/X-Request-Id'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LinkBlocks'
+              examples:
+                unblockedLink:
+                  $ref: '#/components/examples/UnblockedLinkBlocks'
+        '400':
+          $ref: '#/components/responses/InvalidOperatorAction'
+        '401':
+          $ref: '#/components/responses/OperatorUnauthorized'
+        '404':
+          $ref: '#/components/responses/OperatorLinkNotFound'
+        '406':
+          $ref: '#/components/responses/NotAcceptable'
+        '413':
+          $ref: '#/components/responses/OperatorContentTooLarge'
+        '415':
+          $ref: '#/components/responses/OperatorUnsupportedMediaType'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/OperatorServiceUnavailable'
+
+  /api/v1/operator/keys:
+    parameters:
+      - $ref: '#/components/parameters/RequestId'
+    get:
+      operationId: getKeyBlocks
+      tags:
+        - Operators
+      summary: Look up an API key's block
+      description: |
+        Shows whether an API key is blocked, and its block records. The key is
+        identified by its configured name, never by its secret value. Revoked
+        keys can be looked up too.
+      security:
+        - OperatorKeyAuth: []
+      parameters:
+        - name: name
+          in: query
+          required: true
+          description: |
+            The API key's configured name, which is case-sensitive. Never send
+            the key itself. A missing or empty value gets 400. Any other value
+            that does not match the pattern cannot be a name and gets 404.
+          schema:
+            $ref: '#/components/schemas/KeyName'
+          example: marketing
+      responses:
+        '200':
+          description: The key's block and records.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/X-Request-Id'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/KeyBlocks'
+              examples:
+                blockedKey:
+                  $ref: '#/components/examples/BlockedKeyBlocks'
+        '400':
+          $ref: '#/components/responses/InvalidOperatorLookup'
+        '401':
+          $ref: '#/components/responses/OperatorUnauthorized'
+        '404':
+          $ref: '#/components/responses/KeyNotFound'
+        '406':
+          $ref: '#/components/responses/NotAcceptable'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/OperatorServiceUnavailable'
+
+  /api/v1/operator/keys/block:
+    parameters:
+      - $ref: '#/components/parameters/RequestId'
+    post:
+      operationId: blockKey
+      tags:
+        - Operators
+      summary: Block an API key
+      description: |
+        Blocks every link that the API key has created or creates later. Their
+        short URLs then return 410. The key itself still authenticates, and its
+        create requests are answered as usual.
+
+        The block stays in force when the key's secret is replaced under the same
+        name, or when the key is revoked. A key that is already revoked can be
+        blocked.
+
+        Blocking a key that is already blocked succeeds and is recorded, but
+        changes nothing else.
+      security:
+        - OperatorKeyAuth: []
+      requestBody:
+        $ref: '#/components/requestBodies/KeyBlockAction'
+      responses:
+        '200':
+          description: |
+            The block is confirmed: it is recorded and in force on every instance
+            that runs version 1.2 or later. No request for one of the key's links
+            that such an instance receives from now on gets a 302. A request
+            already in progress may still get one.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/X-Request-Id'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/KeyBlocks'
+              examples:
+                blockedKey:
+                  $ref: '#/components/examples/BlockedKeyBlocks'
+        '400':
+          $ref: '#/components/responses/InvalidOperatorAction'
+        '401':
+          $ref: '#/components/responses/OperatorUnauthorized'
+        '404':
+          $ref: '#/components/responses/KeyNotFound'
+        '406':
+          $ref: '#/components/responses/NotAcceptable'
+        '413':
+          $ref: '#/components/responses/OperatorContentTooLarge'
+        '415':
+          $ref: '#/components/responses/OperatorUnsupportedMediaType'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/OperatorServiceUnavailable'
+
+  /api/v1/operator/keys/unblock:
+    parameters:
+      - $ref: '#/components/parameters/RequestId'
+    post:
+      operationId: unblockKey
+      tags:
+        - Operators
+      summary: Remove the block on an API key
+      description: |
+        Removes the key block. Links of the key that also have a link block stay
+        blocked until that block is removed too.
+
+        Each link with no block left redirects again unless its `expiresAt` has
+        passed, it had already expired when it was blocked, or its owner deleted
+        it. The idle period of each unexpired link with idle expiry starts again
+        in full.
+
+        For a key with very many such links, this can take up to a configured
+        limit, 60 seconds by default. If the limit is exceeded, the response is
+        503 and the key stays blocked.
+
+        Unblocking a key that is not blocked succeeds and is recorded, but
+        changes nothing else and does not restart any idle period.
+      security:
+        - OperatorKeyAuth: []
+      requestBody:
+        $ref: '#/components/requestBodies/KeyBlockAction'
+      responses:
+        '200':
+          description: The key is not blocked, and the action is recorded.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/X-Request-Id'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/KeyBlocks'
+              examples:
+                unblockedKey:
+                  $ref: '#/components/examples/UnblockedKeyBlocks'
+        '400':
+          $ref: '#/components/responses/InvalidOperatorAction'
+        '401':
+          $ref: '#/components/responses/OperatorUnauthorized'
+        '404':
+          $ref: '#/components/responses/KeyNotFound'
+        '406':
+          $ref: '#/components/responses/NotAcceptable'
+        '413':
+          $ref: '#/components/responses/OperatorContentTooLarge'
+        '415':
+          $ref: '#/components/responses/OperatorUnsupportedMediaType'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/OperatorServiceUnavailable'
+
   /{code}:
     parameters:
       - $ref: '#/components/parameters/Code'
@@ -533,8 +899,8 @@ paths:
                 $ref: '#/components/schemas/LongUrl'
             Cache-Control:
               description: |
-                Prevents caching, so later clicks are counted and deletion or
-                expiry takes effect immediately.
+                Prevents caching, so later clicks are counted and deletion,
+                expiry or a block takes effect immediately.
               required: true
               schema:
                 type: string
@@ -564,8 +930,9 @@ paths:
                     instance: /unknown-code
         '410':
           description: |
-            The link has expired, at its `expiresAt` or through lack of use, or
-            was deleted.
+            The link has expired, at its `expiresAt` or through lack of use, was
+            deleted, or is blocked by an operator. The response is the same in
+            every case and does not show which one applies.
           headers:
             X-Request-Id:
               $ref: '#/components/headers/X-Request-Id'
@@ -597,6 +964,15 @@ components:
       description: |
         The caller's API key. It identifies the owner of links and is
         rate-limited separately from other keys.
+    OperatorKeyAuth:
+      type: apiKey
+      in: header
+      name: X-Operator-Key
+      description: |
+        An operator's key. It authorizes blocking, unblocking and looking up
+        blocks, and nothing else. Each operator key has a configured name, which
+        is stored in the record of every action taken with it. It is not an API
+        key.
 
   parameters:
     Code:
@@ -624,7 +1000,7 @@ components:
         by default.
 
         - Same key and body: the original status and body are returned, even if
-          the link has since expired or been deleted.
+          the link has since expired or been blocked or deleted.
         - Same key, different body: 422.
         - Same key while the first request is in progress: the first one's
           result, or 409.
@@ -647,6 +1023,32 @@ components:
         causes an error.
       schema:
         $ref: '#/components/schemas/RequestId'
+
+  requestBodies:
+    LinkBlockAction:
+      required: true
+      description: The link and the reason. The body may be at most 16 KB.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/LinkBlockRequest'
+          examples:
+            link:
+              value:
+                code: '1002'
+                reason: Phishing page, report 4711
+    KeyBlockAction:
+      required: true
+      description: The API key's name and the reason. The body may be at most 16 KB.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/KeyBlockRequest'
+          examples:
+            key:
+              value:
+                name: marketing
+                reason: Key leaked and used for phishing, report 4712
 
   headers:
     X-Request-Id:
@@ -828,6 +1230,11 @@ components:
 
             The grace period is not included, so this time can be slightly in the
             past while the link is still active.
+
+            While a link is blocked, this is the deadline from before the block,
+            and it can pass without the link expiring. If the link had not
+            expired when it was blocked, removing the block starts a new idle
+            period, which counts from that moment as if it were a visit.
           examples:
             - '2030-02-14T09:30:00.123456Z'
 
@@ -852,11 +1259,16 @@ components:
         - `expired`: its `expiresAt` has been reached, or it has idle expiry and
           was not visited before its idle deadline and the grace period had
           passed.
-        - `deleted`: its owner deleted it. This takes precedence over `expired`.
+        - `deleted`: its owner deleted it. This takes precedence over `blocked`
+          and `expired`.
+        - `blocked`: an operator of the service blocked the link or the API key
+          that owns it, so it does not redirect. This takes precedence over
+          `expired`. Added in version 1.2.
       enum:
         - active
         - expired
         - deleted
+        - blocked
 
     LinkStats:
       type: object
@@ -948,6 +1360,168 @@ components:
           minimum: 1
           description: Clicks from that host in the period.
 
+    KeyName:
+      type: string
+      description: |
+        The configured name of an API key or an operator key. It is not the
+        secret key itself. Case-sensitive.
+      minLength: 1
+      maxLength: 100
+      pattern: '^[A-Za-z0-9._-]{1,100}$'
+      examples:
+        - marketing
+
+    BlockReason:
+      type: string
+      description: |
+        Why the action is taken, as free text of 1 to 500 Unicode characters. It
+        must not be blank or contain a null character. It is stored with the
+        record and never deleted automatically, so it should not contain personal
+        data.
+      minLength: 1
+      maxLength: 500
+      pattern: '\S'
+      examples:
+        - Phishing page, report 4711
+
+    LinkBlockRequest:
+      type: object
+      description: |
+        A link to block or unblock. Unknown properties are ignored.
+      required:
+        - code
+        - reason
+      properties:
+        code:
+          allOf:
+            - $ref: '#/components/schemas/Code'
+          description: |
+            The link's code, which is case-sensitive. A missing or empty value
+            gets 400. Any other string that does not match the pattern cannot be
+            a code and gets 404.
+        reason:
+          $ref: '#/components/schemas/BlockReason'
+
+    KeyBlockRequest:
+      type: object
+      description: |
+        An API key to block or unblock. Unknown properties are ignored.
+      required:
+        - name
+        - reason
+      properties:
+        name:
+          allOf:
+            - $ref: '#/components/schemas/KeyName'
+          description: |
+            The API key's configured name, which is case-sensitive. Never send
+            the key itself. A missing or empty value gets 400. Any other string
+            that does not match the pattern cannot be a name and gets 404.
+        reason:
+          $ref: '#/components/schemas/BlockReason'
+
+    LinkBlocks:
+      type: object
+      description: |
+        The blocks that apply to a link, and its records. The link is blocked if
+        `linkBlocked` or `keyBlocked` is true.
+      required:
+        - code
+        - keyName
+        - status
+        - linkBlocked
+        - keyBlocked
+        - records
+      properties:
+        code:
+          $ref: '#/components/schemas/Code'
+        keyName:
+          allOf:
+            - $ref: '#/components/schemas/KeyName'
+          description: The name of the API key that owns the link.
+        status:
+          allOf:
+            - $ref: '#/components/schemas/LinkStatus'
+          description: |
+            The link's status, as its owner sees it. A deleted link shows
+            `deleted` even if it is also blocked.
+        linkBlocked:
+          type: boolean
+          description: Whether the link itself has a block.
+        keyBlocked:
+          type: boolean
+          description: Whether the API key that owns the link is blocked.
+        records:
+          type: array
+          description: |
+            Every recorded block and unblock of this link, newest first. Actions
+            on the owning key are not included; look up the key to see them.
+          items:
+            $ref: '#/components/schemas/BlockRecord'
+
+    KeyBlocks:
+      type: object
+      description: Whether an API key is blocked, and its records.
+      required:
+        - name
+        - blocked
+        - records
+      properties:
+        name:
+          allOf:
+            - $ref: '#/components/schemas/KeyName'
+          description: The API key's configured name.
+        blocked:
+          type: boolean
+          description: |
+            Whether the key is blocked, and with it every link it has created or
+            creates later.
+        records:
+          type: array
+          description: |
+            Every recorded block and unblock of this key, newest first. Actions
+            on its individual links are not included.
+          items:
+            $ref: '#/components/schemas/BlockRecord'
+
+    BlockRecord:
+      type: object
+      description: |
+        One successful block or unblock. Its target is the link or key that the
+        record is listed under. Records are kept after a block is removed.
+      required:
+        - action
+        - operator
+        - reason
+        - recordedAt
+        - changed
+      properties:
+        action:
+          type: string
+          description: What the operator did.
+          enum:
+            - block
+            - unblock
+        operator:
+          allOf:
+            - $ref: '#/components/schemas/KeyName'
+          description: The name of the operator key that was used.
+        reason:
+          allOf:
+            - $ref: '#/components/schemas/BlockReason'
+          description: The reason that the operator gave.
+        recordedAt:
+          type: string
+          format: date-time
+          description: When the action was taken, in UTC.
+          examples:
+            - '2030-02-01T14:05:00.123456Z'
+        changed:
+          type: boolean
+          description: |
+            Whether the action added or removed a block. False if the target was
+            already blocked, or already had no block of this kind.
+
     Problem:
       type: object
       description: An RFC 9457 problem detail.
@@ -961,7 +1535,9 @@ components:
         type:
           type: string
           format: uri
-          description: Identifies the kind of problem. Stable across releases.
+          description: |
+            Identifies the kind of problem. Stable across releases. Only operator
+            operations return `key-not-found`.
           enum:
             - urn:shortener:problem:validation-error
             - urn:shortener:problem:malformed-request
@@ -979,6 +1555,7 @@ components:
             - urn:shortener:problem:rate-limited
             - urn:shortener:problem:internal-error
             - urn:shortener:problem:service-unavailable
+            - urn:shortener:problem:key-not-found
         title:
           type: string
           minLength: 1
@@ -1073,6 +1650,75 @@ components:
         expiresAt: null
         idleExpiryDays: 30
         idleExpiresAt: '2030-02-14T09:30:00.123456Z'
+    BlockedLinkBlocks:
+      summary: Link with a link block
+      value:
+        code: '1002'
+        keyName: marketing
+        status: blocked
+        linkBlocked: true
+        keyBlocked: false
+        records:
+          - action: block
+            operator: alex
+            reason: Phishing page, report 4711
+            recordedAt: '2030-02-01T14:05:00.123456Z'
+            changed: true
+    UnblockedLinkBlocks:
+      summary: Link whose only block was removed
+      value:
+        code: '1002'
+        keyName: marketing
+        status: active
+        linkBlocked: false
+        keyBlocked: false
+        records:
+          - action: unblock
+            operator: sam
+            reason: Report 4711 was about another link
+            recordedAt: '2030-02-01T15:20:00.123456Z'
+            changed: true
+          - action: block
+            operator: alex
+            reason: Phishing page, report 4711
+            recordedAt: '2030-02-01T14:05:00.123456Z'
+            changed: true
+    NeverBlockedLinkBlocks:
+      summary: Link that was never blocked
+      value:
+        code: '1000'
+        keyName: marketing
+        status: active
+        linkBlocked: false
+        keyBlocked: false
+        records: []
+    BlockedKeyBlocks:
+      summary: Blocked API key
+      value:
+        name: marketing
+        blocked: true
+        records:
+          - action: block
+            operator: alex
+            reason: Key leaked and used for phishing, report 4712
+            recordedAt: '2030-02-01T14:10:00.123456Z'
+            changed: true
+    UnblockedKeyBlocks:
+      summary: API key whose block was removed
+      value:
+        name: marketing
+        blocked: false
+        records:
+          - action: unblock
+            operator: sam
+            reason: Key replaced and harmful links blocked one by one
+            recordedAt: '2030-02-02T09:00:00.123456Z'
+            changed: true
+          - action: block
+            operator: alex
+            reason: Key leaked and used for phishing, report 4712
+            recordedAt: '2030-02-01T14:10:00.123456Z'
+            changed: true
 
   responses:
     MalformedPath:
@@ -1212,3 +1858,185 @@ components:
                 status: 503
                 detail: The service is temporarily unavailable. Try again later.
                 instance: /api/v1/links
+    InvalidOperatorAction:
+      description: |
+        The body is not readable JSON (`malformed-request`), or the target or the
+        reason is missing or invalid (`validation-error`). Nothing was changed or
+        recorded. The body is validated before the target is looked up, so an
+        invalid reason gets 400 whether or not the target exists.
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/X-Request-Id'
+      content:
+        application/problem+json:
+          schema:
+            oneOf:
+              - $ref: '#/components/schemas/ValidationProblem'
+              - $ref: '#/components/schemas/MalformedRequestProblem'
+          examples:
+            missingReason:
+              summary: Missing or blank reason
+              value:
+                type: urn:shortener:problem:validation-error
+                title: Validation failed
+                status: 400
+                detail: One or more values are invalid.
+                instance: /api/v1/operator/links/block
+                errors:
+                  - field: reason
+                    message: is required
+            malformedJson:
+              summary: Unreadable JSON
+              value:
+                type: urn:shortener:problem:malformed-request
+                title: Malformed request
+                status: 400
+                detail: The request body is not valid JSON.
+                instance: /api/v1/operator/links/block
+    InvalidOperatorLookup:
+      description: The query parameter that identifies the link or key is missing or empty.
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/X-Request-Id'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ValidationProblem'
+          examples:
+            missingCode:
+              summary: Link lookup without a code
+              value:
+                type: urn:shortener:problem:validation-error
+                title: Validation failed
+                status: 400
+                detail: One or more values are invalid.
+                instance: /api/v1/operator/links
+                errors:
+                  - field: code
+                    message: is required
+            missingName:
+              summary: Key lookup without a name
+              value:
+                type: urn:shortener:problem:validation-error
+                title: Validation failed
+                status: 400
+                detail: One or more values are invalid.
+                instance: /api/v1/operator/keys
+                errors:
+                  - field: name
+                    message: is required
+    OperatorUnauthorized:
+      description: |
+        The `X-Operator-Key` header is missing or its key is invalid. An API key
+        is not accepted instead. Nothing was changed. The operator key is checked
+        before the rest of the request, so the response is the same whether or
+        not the link or key exists.
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/X-Request-Id'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          examples:
+            unauthorized:
+              value:
+                type: urn:shortener:problem:unauthorized
+                title: Unauthorized
+                status: 401
+                detail: A valid operator key is required in the X-Operator-Key header.
+                instance: /api/v1/operator/links/block
+    OperatorLinkNotFound:
+      description: No link has this code. Nothing was changed or recorded.
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/X-Request-Id'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          examples:
+            linkNotFound:
+              value:
+                type: urn:shortener:problem:link-not-found
+                title: Link not found
+                status: 404
+                detail: No link was found for this code.
+                instance: /api/v1/operator/links/block
+    KeyNotFound:
+      description: No API key has this name. Nothing was changed or recorded.
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/X-Request-Id'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          examples:
+            keyNotFound:
+              value:
+                type: urn:shortener:problem:key-not-found
+                title: API key not found
+                status: 404
+                detail: No API key was found with this name.
+                instance: /api/v1/operator/keys/block
+    OperatorContentTooLarge:
+      description: The request body is larger than 16 KB. Nothing was changed.
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/X-Request-Id'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          examples:
+            contentTooLarge:
+              value:
+                type: urn:shortener:problem:content-too-large
+                title: Content too large
+                status: 413
+                detail: The request body exceeds the size limit.
+                instance: /api/v1/operator/links/block
+    OperatorUnsupportedMediaType:
+      description: |
+        The request body's content type is not `application/json`. Nothing was
+        changed.
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/X-Request-Id'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          examples:
+            unsupportedMediaType:
+              value:
+                type: urn:shortener:problem:unsupported-media-type
+                title: Unsupported media type
+                status: 415
+                detail: The request body must be application/json.
+                instance: /api/v1/operator/links/block
+    OperatorServiceUnavailable:
+      description: |
+        The database is unavailable or too slow, or another action on the same
+        target is still running. A block or unblock is not confirmed. In rare
+        cases it has still taken effect, because only the database's reply was
+        lost. Look up the target to check, or repeat the action, which is
+        harmless.
+      headers:
+        Retry-After:
+          $ref: '#/components/headers/Retry-After'
+        X-Request-Id:
+          $ref: '#/components/headers/X-Request-Id'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          examples:
+            serviceUnavailable:
+              value:
+                type: urn:shortener:problem:service-unavailable
+                title: Service unavailable
+                status: 503
+                detail: The service is temporarily unavailable. Try again later.
+                instance: /api/v1/operator/links/block
