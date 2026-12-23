@@ -1,0 +1,71 @@
+{
+  "ready": true,
+  "checklist": [
+    {
+      "item": "Reported bug is fixed for existing and new links",
+      "status": "pass",
+      "evidence": "Code: UrlPolicy now returns the fragment exactly as submitted, and LinkRepository.FIND_ACTIVE_DUPLICATE compares it with the fragment read from the stored URL. Links created by 1.0 are therefore covered without a data change. New links: FragmentRegressionTest (9 cases) checks separate codes and correct redirects; verification-report.md says all 9 cases fail on 1.0.0 and pass on 1.1. Existing links: ReleasedDatabaseUpgradeTest starts 1.1 on a dump of a database that 1.0.0 filled through its API. The same URL and fragment returns the 1.0 link, a different fragment creates a new link, and links that 1.0 inserts after the upgrade follow the same rule. Past mix-ups are not repaired; see known_limitations."
+    },
+    {
+      "item": "Build and tests",
+      "status": "pass",
+      "evidence": "verification-report.md, 2026-12-23: `mvn -q -B verify` passed with 438 tests, 0 failures, 0 errors and 0 skipped (434 before verification added four). Seven defects seeded one at a time were all caught. A search of the source found no disabled tests or assumptions. This review read the reports, main code and tests but did not re-run the build. The final 438-test suite is reported as run once. test-report.md, with 335 tests, describes 1.0 and was not used as evidence for 1.1."
+    },
+    {
+      "item": "Backward compatibility",
+      "status": "pass",
+      "evidence": "Links without idle expiry have exactly the 1.0 response fields (IdleExpiryTest.withoutIdleExpiry). Idempotent creates completed by 1.0 still replay, and a different URL with the same key still gets 422 (ReleasedDatabaseUpgradeTest). The state-rule refactoring edited no existing test, according to the report. Two client-visible changes are intended and are in CHANGELOG.md: URLs that differ only in the fragment can now get 201 with a new code instead of 200, and `idleExpiryDays`, which 1.0 ignored, is now validated and applied. There is one accepted exception to CR-11 for idempotency records written by 1.0; see known_limitations."
+    },
+    {
+      "item": "Migrations and upgrade",
+      "status": "pass",
+      "evidence": "V5 only adds an index. V6 only adds nullable columns and a NOT VALID check, with a 2 s lock timeout. No existing row is rewritten. ReleasedDatabaseUpgradeTest confirms that the released links and clicks are unchanged. With default settings, a database of one million links, one million clicks and 100,000 idempotency records upgraded and started in 4.3 s (V5 3.3 s, V6 0.01 s). StartupTest covers V6 giving up on a busy table and succeeding at the next start. By hand, 1.0.0 and 1.1.0 ran against one database and all 23 checks passed, including an upgrade while 1.0 was running and a return to 1.0."
+    },
+    {
+      "item": "Requirement and risk traceability",
+      "status": "pass",
+      "evidence": "verification-report.md maps CR-1 to CR-50 and R-1 to R-14 to named tests, which matches the ids in change-request.md and impact-analysis.md. TraceabilityTest fails the build if one of these ids, or a baseline FR or M id, is no longer named in a test. It checks that ids are named, not how well they are tested. CR-35, CR-38, CR-47, R-1 and R-11 are tested only with `-Pload`. CR-7, the released-build part of CR-39, R-13 and CR-44's failure on 1.0 rely on manual checks. For CR-50, tests cover only the metrics; this review read the operations guide and found every topic that CR-50 lists."
+    },
+    {
+      "item": "Load-test results",
+      "status": "pass",
+      "evidence": "`mvn -q -B test -Pload` met every target. Redirects at 500/s: idle links p95 3.2 ms and p99 4.2 ms, other links p95 2.5 ms and p99 3.3 ms (targets 50 and 100 ms). Creates and details at 50/s: p95 17.3 ms (target 200 ms). Statistics over one million clicks: p95 700.5 ms (target 1 s). Visits and clicks were stored within 5 s. For comparison, ordinary redirects had p95 3.2 ms and p99 4.2 ms on 1.0.0, and 3.3 and 5.6 ms after the refactoring, so no slowdown was measurable. Each build was measured once, with client, service and database on one laptop, and the figures exclude a 2 s warm-up. They are indicative, not a capacity statement."
+    },
+    {
+      "item": "Container image and Compose",
+      "status": "pass",
+      "evidence": "Checked by hand with `docker compose up --build`: V1 to V6 were applied and the service README's examples gave the expected results. Stopping right after 50 redirects took 0.7 s, and all 50 clicks and the latest visit were stored. The image runs as a non-root user, and the stop grace period is 75 s. No automated test covers the image or Compose."
+    },
+    {
+      "item": "Documentation",
+      "status": "pass",
+      "evidence": "CHANGELOG.md covers the fix, the new feature, what clients and operators will notice, and which 1.0 statements no longer hold. The API README covers the fragment rule, idle expiry, the new setting and the 400 and 404 rules. operations.md covers the migrations, upgrade order, rollback, new metrics and alert, early expiry and the grace period. The settings and defaults in the README match application.yaml. openapi.yaml is at 1.1.0 and describes the new fields, the fragment rule and the 400 response. Two gaps do not block the release. First, docs/README.md says compose.yaml is in the repository root, but in this workspace it is in `service/`, so the quick start must be run from there. Second, the tests and the Compose check used service/README.md, and the inputs do not show that the examples in docs/README.md were run."
+    }
+  ],
+  "risks": [
+    "V5 blocks creates and deletes while it builds the index. It took 3.3 s for one million links on a laptop, against a 10 s socket timeout. A larger table or slower server could exceed the timeout and stop the new instance from starting. Time it on a copy of the production database, and raise SHORTENER_DB_SOCKET_TIMEOUT for the first 1.1 instance if needed.",
+    "V6 briefly needs exclusive locks on `idempotency_keys` and `links`. Long queries or open transactions can make requests on 1.0 pause for up to about 2 s, or 4 s for creates with an Idempotency-Key, and make V6 fail with a lock timeout. End long transactions first and upgrade at a quiet time.",
+    "If clients use `idleExpiryDays` before every instance runs 1.1, visits served by 1.0 are not recorded and do not keep a link alive. Announce the feature only after the deployment is complete.",
+    "Links in use can expire early if visits cannot be stored for about as long as the grace period (10 minutes by default, less about 8 seconds), or if a crash loses unstored visits. Add the alert on shortener_visits_oldest_age_seconds and choose the grace period deliberately.",
+    "Idle expiry assumes that the instances' clocks are roughly synchronized. This was not tested with clocks that differ. Keep clocks synchronized and use the same grace period on every instance.",
+    "The map of waiting visits has no size limit, so memory use grows with the number of different idle links visited during a long write failure.",
+    "An ordinary build does not catch latency or large-upgrade regressions, because those tests run only with `-Pload`. The check of the released 1.0 build beside 1.1 was manual. Repeat both when the related code changes.",
+    "Creates and details had a p95 of 310 ms in the first 2 s after a start, above the 200 ms target that applies after warm-up. It was 232 ms on 1.0. Expect slower responses just after each instance starts.",
+    "The inputs contain no dependency or image vulnerability scan, and the base images use floating tags, so a rebuild may differ from the image that was checked. Scan the release image and pin it by digest.",
+    "The threat model was not updated for 1.1, and the inputs contain no separate security review of idle expiry. Tests do check input validation for the new field and that visits store nothing about visitors except the time.",
+    "Deployment risks from 1.0 remain: set SHORTENER_TRUSTED_PROXIES behind a proxy, block `/actuator/` and `/v3/` from the internet, terminate TLS at the proxy, and set up backups, because the repository has none."
+  ],
+  "rollback": "Back up the database before the upgrade, and rehearse the rollback with your own settings on a copy. To roll back, deploy 1.0.0 and leave the schema as it is. There are no down migrations and none are needed: 1.0 does not use the V5 index or V6 columns, and Flyway accepts the newer migrations. The manual check started 1.0.0 again on an upgraded database, and later 1.1 again. If a migration fails, it is rolled back, the new instance exits and 1.0 keeps running. After a V5 timeout, check for an index build that is still running in PostgreSQL and end it before retrying. Effects of a rollback: the fragment bug returns; links created by 1.1 keep working; links with idle expiry stop expiring through lack of use, and those that had already done so work again; `idleExpiryDays` is ignored; visits are recorded only as clicks. Before upgrading again, and while 1.0 is still running, run the SQL statement under 'Restoring visits from clicks' in operations.md. Otherwise links that were in use under 1.0 can expire as soon as 1.1 starts. Dropped clicks cannot be restored this way.",
+  "known_limitations": [
+    "Links that 1.0 returned for the wrong fragment are not repaired. The client must shorten the URL again without the old Idempotency-Key, because a retry with it returns the old response until its record expires (24 hours by default).",
+    "While 1.0 instances are still running during a deployment, they still have the fragment bug.",
+    "If 1.0 stored an idempotent response, a retry that changes only `idleExpiryDays` gets the original response instead of 422, until that record expires.",
+    "The idle setting of an existing link cannot be changed. Shortening a URL that already has an active link returns that link with its own setting, even if another was requested.",
+    "A visit in about the last 5 seconds of the grace period may not count. During the grace period, `idleExpiresAt` can be in the past while `status` is still `active`.",
+    "Bots and link previews that send GET requests count as visits, so regularly crawled links may never expire. HEAD requests do not count.",
+    "Raising the grace period can bring back links that recently expired through lack of use. If the URL has been shortened again since, two links for it are then active.",
+    "No metric counts visits lost in a crash or at shutdown. Shutdown logs them; a crash logs nothing.",
+    "requirements.md and architecture.md still describe 1.0. CHANGELOG.md lists the statements that no longer hold.",
+    "Unchanged from 1.0: all generated codes come from one database sequence and can be guessed; rate limits are per instance and reset at restart; clicks can be lost under overload, in an outage or in a crash; links and clicks are never cleaned up; and without the database, redirects fail with 503."
+  ]
+}
