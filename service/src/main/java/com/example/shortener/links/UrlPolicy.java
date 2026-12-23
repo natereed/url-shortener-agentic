@@ -34,8 +34,13 @@ public class UrlPolicy {
         this.ownHost = comparableHost(ownHost);
     }
 
-    /** A valid URL, normalized. Only the host may be logged. */
-    public record ValidUrl(String normalized, String host) {
+    /**
+     * A valid URL. Only the host may be logged.
+     *
+     * @param normalized the URL without its fragment, normalized
+     * @param fragment exactly as submitted, from the first '#' onwards, or empty if there is none
+     */
+    public record ValidUrl(String normalized, String fragment, String host) {
     }
 
     /** Why a URL is not acceptable. The message never quotes the URL. */
@@ -83,9 +88,10 @@ public class UrlPolicy {
 
         boolean defaultPort = port.isEmpty() || port.equals(scheme.equals("http") ? "80" : "443");
         int restStart = url.indexOf("://") + 3 + authority.length();
-        int fragment = url.indexOf('#');
-        String rest = url.substring(restStart, fragment < 0 ? url.length() : fragment);
-        return new ValidUrl(scheme + "://" + host + (defaultPort ? "" : ":" + port) + rest, host);
+        int fragmentStart = url.indexOf('#') < 0 ? url.length() : url.indexOf('#');
+        String rest = url.substring(restStart, fragmentStart);
+        return new ValidUrl(scheme + "://" + host + (defaultPort ? "" : ":" + port) + rest,
+                url.substring(fragmentStart), host);
     }
 
     private static void checkHost(String host) throws InvalidUrlException {

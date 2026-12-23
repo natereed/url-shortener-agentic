@@ -122,7 +122,7 @@ class CreateLinkTest extends IntegrationTest {
         String path = uniqueUrl().substring("https://example.com".length());
         JsonNode first = json(create(ALICE, body("https://example.com" + path + "#a")));
         HttpResponse<String> second = create(ALICE, """
-                {"url": "HTTPS://EXAMPLE.com:443%s#b", "alias": null, "expiresAt": "2099-01-01T00:00:00Z"}"""
+                {"url": "HTTPS://EXAMPLE.com:443%s#a", "alias": null, "expiresAt": "2099-01-01T00:00:00Z"}"""
                 .formatted(path));
         assertThat(second.statusCode()).isEqualTo(200);
         assertThat(json(second)).isEqualTo(first);
