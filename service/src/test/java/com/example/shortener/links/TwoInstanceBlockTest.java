@@ -81,6 +81,63 @@ class TwoInstanceBlockTest extends OperatorTest {
                 assertEverywhere(302, first);
             }
             createsDuringBlock();
+            for (int instance = 0; instance < 2; instance++) {
+                visitorsDuringBlock(instance, LINKS);
+                visitorsDuringBlock(instance, KEYS);
+            }
+        }
+    }
+
+    private record Answer(long sentAt, int status) {
+    }
+
+    /**
+     * Visitors keep following one link on both instances while it is blocked and unblocked. What counts is when a
+     * request was sent: any time after a confirmation, the answer must be the confirmed one.
+     */
+    private void visitorsDuringBlock(int instance, String target) throws Exception {
+        Key key = newKey();
+        String code = newLink(key.secret(), uniqueUrl());
+        String field = target.equals(LINKS) ? "code" : "name";
+        String value = target.equals(LINKS) ? code : key.name();
+        AtomicBoolean finished = new AtomicBoolean();
+        List<Future<List<Answer>>> visitors = new ArrayList<>();
+        long blocked;
+        long unblocking;
+        long unblocked;
+        try (ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            for (int i = 0; i < 6; i++) {
+                int visited = i % 2;
+                String method = i % 3 == 0 ? "HEAD" : "GET";
+                visitors.add(executor.submit(() -> {
+                    List<Answer> answers = new ArrayList<>();
+                    while (!finished.get()) {
+                        long sentAt = System.nanoTime();
+                        answers.add(new Answer(sentAt, follow(visited, method, code)));
+                    }
+                    return answers;
+                }));
+            }
+            try {
+                Thread.sleep(150);
+                operate(instance, target + "/block", field, value);
+                blocked = System.nanoTime();
+                Thread.sleep(150);
+                unblocking = System.nanoTime();
+                operate(1 - instance, target + "/unblock", field, value);
+                unblocked = System.nanoTime();
+                Thread.sleep(150);
+            } finally {
+                finished.set(true);
+            }
+        }
+        for (Future<List<Answer>> visitor : visitors) {
+            List<Answer> answers = visitor.get();
+            // The last request sent before the unblock can be answered after it, so it may be either.
+            List<Answer> during = answers.stream().filter(a -> a.sentAt() > blocked && a.sentAt() < unblocking).toList();
+            assertThat(during).hasSizeGreaterThan(1);
+            assertThat(during.subList(0, during.size() - 1)).extracting(Answer::status).containsOnly(410);
+            assertThat(answers).filteredOn(a -> a.sentAt() > unblocked).extracting(Answer::status).containsOnly(302);
         }
     }
 
