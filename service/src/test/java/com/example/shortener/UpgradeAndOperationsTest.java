@@ -2,6 +2,7 @@ package com.example.shortener;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.net.ServerSocket;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -19,6 +20,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
 import org.flywaydb.core.Flyway;
@@ -143,6 +145,104 @@ class UpgradeAndOperationsTest {
                 }
             }
             assertThat(deadline(first, code)).isAfter(Instant.now().plus(Duration.ofHours(23)));
+        }
+    }
+
+    @Test
+    @DisplayName("CR-32: a killed instance loses only the visits it had not stored, and a later visit restarts the period")
+    void crashLosesOnlyUnstoredVisits(@TempDir Path logs) throws Exception {
+        String links = "SELECT string_agg(concat_ws(' ', code, url, created_at, idle_expiry_days), ',' ORDER BY id) FROM links";
+        try (Connection database = newDatabase("crash")) {
+            String stored;
+            String unstored;
+            try (ConfigurableApplicationContext app = start("crash")) {
+                stored = idleLink(app, "https://example.com/stored");
+                unstored = idleLink(app, "https://example.com/unstored");
+            }
+            // In their grace period, so that only a visit can keep them alive for long.
+            database.createStatement().execute("UPDATE links SET created_at = now() - interval '24 hours 1 minute'");
+            String before = query(database, links);
+
+            int port;
+            try (ServerSocket free = new ServerSocket(0)) {
+                port = free.getLocalPort();
+            }
+            // A process of its own, because only that can be killed.
+            ProcessBuilder command = new ProcessBuilder(
+                    Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                    "-cp", System.getProperty("java.class.path"), ShortenerApplication.class.getName());
+            command.environment().putAll(Map.of("SERVER_PORT", Integer.toString(port),
+                    "SHORTENER_PUBLIC_BASE_URL", "http://localhost:8080",
+                    "SHORTENER_VISITOR_HASH_SALT", "salt-0123456789abcdef0123456789abcdef",
+                    "SHORTENER_DB_URL", url("crash"), "SHORTENER_DB_USERNAME", POSTGRES.getUsername(),
+                    "SHORTENER_DB_PASSWORD", POSTGRES.getPassword(), "SHORTENER_API_KEYS", "dev:" + KEY));
+            Path log = logs.resolve("instance.log");
+            Process instance = command.redirectErrorStream(true).redirectOutput(log.toFile()).start();
+            try {
+                Instant limit = Instant.now().plusSeconds(60);
+                while (!Files.readString(log).contains("Started ShortenerApplication")) {
+                    assertThat(instance.isAlive() && Instant.now().isBefore(limit)).as(Files.readString(log)).isTrue();
+                    Thread.sleep(100);
+                }
+                HttpClient client = HttpClient.newHttpClient();
+                String base = "http://localhost:" + port + "/";
+                assertThat(client.send(HttpRequest.newBuilder(URI.create(base + stored)).build(),
+                        BodyHandlers.discarding()).statusCode()).isEqualTo(302);
+                limit = Instant.now().plus(STORED_WITHIN);
+                while (query(database, "SELECT last_visited_at FROM links WHERE last_visited_at IS NOT NULL") == null) {
+                    assertThat(Instant.now()).as("visit stored within 5 s").isBefore(limit);
+                    Thread.sleep(50);
+                }
+                database.setAutoCommit(false);
+                // Reading stays possible, storing does not.
+                database.createStatement().execute("LOCK TABLE links IN EXCLUSIVE MODE");
+                assertThat(client.send(HttpRequest.newBuilder(URI.create(base + unstored)).build(),
+                        BodyHandlers.discarding()).statusCode()).isEqualTo(302);
+            } finally {
+                instance.destroyForcibly().waitFor();
+            }
+            // An abandoned statement could still finish once the lock is gone, so end its session first.
+            query(database, "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity"
+                    + " WHERE datname = 'crash' AND pid <> pg_backend_pid()");
+            database.rollback();
+            database.setAutoCommit(true);
+
+            assertThat(query(database, links)).isEqualTo(before);
+            assertThat(query(database, "SELECT string_agg(code, ',') FROM links WHERE last_visited_at IS NOT NULL"))
+                    .as("only the visit that was not stored is lost").isEqualTo(stored);
+            try (ConfigurableApplicationContext app = start("crash")) {
+                assertThat(deadline(app, stored)).isAfter(Instant.now().plus(Duration.ofHours(23)));
+                Instant visited = Instant.now();
+                visit(app, unstored);
+                awaitDeadlineAfter(app, unstored, visited.plus(Duration.ofDays(1)).minusSeconds(1));
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("CR-17, CR-18, CR-19: a configured grace period applies to existing links, and the default expiry limits idle links")
+    void configuresGracePeriod() throws Exception {
+        try (Connection database = newDatabase("grace")) {
+            String code;
+            try (ConfigurableApplicationContext app = start("grace")) {
+                code = idleLink(app, "https://example.com/grace");
+                // Two minutes past its deadline, well within the default of ten.
+                database.createStatement().execute("UPDATE links SET created_at = now() - interval '24 hours 2 minutes'");
+                assertThat(call(app, "/api/v1/links/" + code, null).body()).contains("\"status\":\"active\"");
+            }
+            try (ConfigurableApplicationContext app = start("grace", "SHORTENER_IDLE_EXPIRY_GRACE_PERIOD=1m")) {
+                assertThat(call(app, "/api/v1/links/" + code, null).body()).contains("\"status\":\"expired\"");
+                assertThat(call(app, "/" + code, null).statusCode()).isEqualTo(410);
+            }
+            try (ConfigurableApplicationContext app = start("grace", "SHORTENER_IDLE_EXPIRY_GRACE_PERIOD=30d",
+                    "SHORTENER_DEFAULT_LINK_EXPIRY=12h")) {
+                assertThat(call(app, "/api/v1/links/" + code, null).body()).contains("\"status\":\"active\"");
+                JsonNode limited = new JsonMapper().readTree(call(app, "/api/v1/links",
+                        "{\"url\": \"https://example.com/default\", \"idleExpiryDays\": 1}").body());
+                assertThat(limited.get("idleExpiresAt")).isEqualTo(limited.get("expiresAt"));
+                assertThat(Instant.parse(limited.get("expiresAt").stringValue()))
+                        .isBefore(Instant.now().plus(Duration.ofHours(13)));
+            }
         }
     }
 
