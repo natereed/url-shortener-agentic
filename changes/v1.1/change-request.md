@@ -42,7 +42,7 @@ The baseline applies the active/expired rule in two places: `Link.status`, used 
 - CR-14: Before its first visit, an idle link's idle deadline is its creation time plus `idleExpiryDays` × 24 hours. *Extends FR-28.*
 - CR-15: Each visit moves the idle deadline to the time of that visit plus `idleExpiryDays` × 24 hours. *Extends FR-26 and FR-37.*
 - CR-16: Visits may be stored late or out of order, by one or several instances. An earlier visit never moves the idle deadline back. *Extends NFR-19.*
-- CR-17: An idle link stays active until its stop time and is expired from that moment. During the grace period it still redirects, and such a visit restarts the period like any other. *Extends FR-26 and FR-28.*
+- CR-17: An idle link stays active until its stop time and is expired from that moment. During the grace period it still redirects, and such a visit restarts the period like any other, provided it is stored before the stop time. Otherwise CR-21 applies: a visit in the last moments of the grace period may not count. *Extends FR-26 and FR-28.*
 - CR-18: The grace period is the same for all idle links. It is configurable without rebuilding, and defaults to 10 minutes. An invalid value stops the service at startup with a message that names the setting. *Extends NFR-28.*
 - CR-19: If an idle link also has an `expiresAt`, it expires at whichever comes first. A visit never extends it past `expiresAt`, and the grace period does not apply to `expiresAt`. *Preserves FR-7 and FR-28.*
 - CR-20: An idle link that has expired stays expired. A later visit gets 410, records no click and does not restart the period. *Extends FR-28; preserves FR-37.*
@@ -85,8 +85,8 @@ The baseline applies the active/expired rule in two places: `Link.status`, used 
 
 ### Encoded slashes
 
-- CR-41: A path that contains an encoded slash, such as `/a%2Fb`, still gets 400 with problem type `malformed-request`. *Preserves FR-54 and current behaviour.*
-- CR-42: Any other value that cannot be a code still gets 404. *Preserves FR-27 and FR-35.*
+- CR-41: A path that the request firewall rejects still gets 400 with problem type `malformed-request`. That includes an encoded slash (`/a%2Fb`), backslash (`%5C`), full stop (`%2E`) or null character (`%00`). The firewall's settings do not change. *Preserves FR-54 and current behaviour.*
+- CR-42: A value that cannot be a code, in a request that the server and its firewall accept, still gets 404. *Preserves FR-27 and FR-35.*
 - CR-43: The API contract and the README state both rules without contradiction, and the contract lists the 400 response for each operation that has a code in its path. *Changes the documentation of FR-27, FR-35 and FR-56 only.*
 
 ### Tests and documentation
