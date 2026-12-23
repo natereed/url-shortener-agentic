@@ -8,7 +8,8 @@ also took 88 to 121 s where it finished, longer than the default limit of 60 s, 
 All other load targets were met in every run. The decision's measure of success is met.
 
 Only files under `src/test/` and this report changed. Verified on 2026-12-23. I found no functional defect in the service.
-The two points under "For the service owner" need a decision before release.
+The two points under "For the service owner" needed a decision before release. It is recorded under
+"Service owner's decision on the load tests", after further load tests.
 
 ## For the service owner
 
@@ -137,6 +138,49 @@ The load generator had been warmed up before. All answers were 302.
 
 **Statistics.** The median stayed at 656 to 680 ms. With 20 requests, the test's p95 is the slowest one, so a single slow request misses the target. 1.1 missed it as well, and
 the statistics code did not change in 1.2.
+
+## Follow-up load tests
+
+Run after this report was first accepted, on the same code, service and laptop, with fewer other programs active. They were not
+run by the verification stage. **They do not show that every target is met: two of three rounds missed a redirect target.**
+
+`mvn -B test -Pload`, p95 / p99 in milliseconds:
+
+| Measurement | Target | Round 1 | Round 2 | Round 3 |
+|---|---|---|---|---|
+| Redirects of idle links, 500/s | 50 / 100 | 3.7 / 6.1 | 3.0 / 5.1 | 5.8 / **437.9** |
+| Redirects of other links, 500/s | 50 / 100 | 2.0 / 2.9 | 1.9 / 2.9 | 2.5 / 3.5 |
+| Redirects over 5,000 keys, 500/s | 50 / 100 | 1.9 / 2.3 | **111.4 / 200.1** | 2.3 / 29.3 |
+| Redirects during a large unblock, 500/s | 50 / 100, all 302 | at worst 3.3 / 19.4 | not reached | at worst 30.2 / 93.8 |
+| Creates and details, 50/s | 200 | 14.9 | 15.2 | 17.4 |
+| Statistics over one million clicks | 1,000 | 800 | 665 | 845 |
+| Unblock of a key with one million idle links | none; default limit 60 s | 72 s | not reached | 96 s |
+
+- **No 503 occurred** in any round, and statistics met their target in all three.
+- Both misses happened while nothing was being unblocked. Round 2 overlapped with the start of the release check on the same laptop.
+
+**1.1 and 1.2 compared.** Both packaged jars ran at once on one database (1.2 million links, 5,001 keys) and took turns at 500
+redirects per second for 8 seconds. All 14 runs met the targets, and every answer was 302.
+
+| Database | Version | Runs | p50 | p95 | p99 |
+|---|---|---|---|---|---|
+| Settled | 1.1 | 3 | 1.9 to 2.6 | 5.2 to 8.5 | 25.8 to 36.8 |
+| Settled | 1.2 | 3 | 2.0 to 2.7 | 6.0 to 13.8 | 31.0 to 38.1 |
+| Just after rewriting 300,000 links | 1.1 | 4 | 1.9 to 2.1 | 4.0 to 8.4 | 24.7 to 42.5 |
+| Just after rewriting 300,000 links | 1.2 | 4 | 2.0 to 2.3 | 3.7 to 15.3 | 6.4 to 55.6 |
+
+The two versions overlap, so these runs show no slowdown in 1.2. The occasional stalls are most likely the laptop's, which runs the
+client, service and database together, but that is not proven, and neither is the cause of the earlier 503s.
+
+## Service owner's decision on the load tests
+
+The service owner accepts the missed load targets for releasing 1.2, because of the hardware limits of the load-test
+environment. The missed runs above stay on record. The targets themselves are unchanged and remain unproven on production-like
+hardware, so the load tests must be repeated there before a public deployment.
+
+The owner also accepts, for this release, the residual risks R-1 to R-20 in `threat-model.md`. This includes the ways round a link block
+in R-16: the owner of a blocked link can delete it, or wait for its `expiresAt`, and shorten the URL again. The answer to that is a
+key block.
 
 ## Docker Compose
 

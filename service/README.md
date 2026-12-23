@@ -122,7 +122,8 @@ withdraws them all: the service then runs as usual, but nobody can block or unbl
 not start if an operator key is also an API key.
 
 `SHORTENER_OPERATOR_UNBLOCK_TIMEOUT` limits how long unblocking an API key may take, `60s` by default.
-On a laptop, a key with one million idle links took 59 seconds, so raise the limit for keys that large.
+On a laptop, a key with one million idle links took between 59 and 121 seconds, so raise the limit for keys that
+large, and unblock them at a quiet time.
 
 Behind a proxy, set `SHORTENER_TRUSTED_PROXIES` to its addresses or CIDR ranges. Otherwise all
 visitors share the proxy's rate limit.

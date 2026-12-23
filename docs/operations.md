@@ -728,6 +728,9 @@ earlier. In the second case the unblock goes on in the background.
 
 **While it runs:**
 
+- **Other visitors can get 503.** The many database writes can slow redirects of other keys' links too. In load tests on a
+  busy laptop, some of them got 503 while a key with one million idle links was being unblocked. Unblock very large keys at
+  a quiet time, and watch the 503s.
 - **Do not start or restart instances.** The one that runs the unblock would abort it, because shutdown waits at
   most 35 seconds. One that starts has to wait for the same key and can exit with a database timeout.
 - Other actions on this key or its links with idle expiry can get 503, and so can their owner when deleting such a
