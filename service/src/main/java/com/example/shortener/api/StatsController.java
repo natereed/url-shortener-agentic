@@ -33,7 +33,7 @@ class StatsController {
     @GetMapping(path = "/api/v1/links/{code}/stats", produces = APPLICATION_JSON_VALUE)
     @Operation(operationId = "getLinkStats", summary = "Get a link's click statistics", description = """
             Returns click statistics for a period of whole UTC days. Every figure is limited to that period. \
-            Statistics stay available after the link expires or is deleted.
+            Statistics stay available after the link expires or is blocked or deleted.
 
             | Given | Period |
             |---|---|

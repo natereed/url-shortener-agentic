@@ -7,6 +7,7 @@ public enum ProblemType {
     UNAUTHORIZED("unauthorized", 401, "Unauthorized", "A valid API key is required in the X-API-Key header."),
     NOT_FOUND("not-found", 404, "Not found", "There is no resource at this path."),
     LINK_NOT_FOUND("link-not-found", 404, "Link not found", "No link was found for this code."),
+    KEY_NOT_FOUND("key-not-found", 404, "API key not found", "No API key was found with this name."),
     METHOD_NOT_ALLOWED("method-not-allowed", 405, "Method not allowed", "This resource does not support the method."),
     NOT_ACCEPTABLE("not-acceptable", 406, "Not acceptable", "This resource is only available as application/json."),
     ALIAS_TAKEN("alias-taken", 409, "Alias already taken", "The requested alias is already in use."),

@@ -32,8 +32,10 @@ import org.springframework.context.annotation.Configuration;
 public class OpenApiConfig {
 
     public static final String API_KEY_SCHEME = "ApiKeyAuth";
+    public static final String OPERATOR_KEY_SCHEME = "OperatorKeyAuth";
     public static final String RESPONSES = "#/components/responses/";
     public static final String CODE_PATTERN = "^[A-Za-z0-9_-]{3,32}$";
+    public static final String KEY_NAME_PATTERN = "^[A-Za-z0-9._-]{1,100}$";
     public static final String LONG_URL_PATTERN = "^[Hh][Tt][Tt][Pp][Ss]?://[!-~]+$";
 
     private static final String SCHEMAS = "#/components/schemas/";
@@ -43,11 +45,12 @@ public class OpenApiConfig {
     @Bean
     OpenAPI openApi(ShortenerProperties properties) {
         return new OpenAPI()
-                .info(new Info().title("URL Shortener API").version("1.1.0")
+                .info(new Info().title("URL Shortener API").version("1.2.0")
                         .summary("Create short links, redirect visitors and report click analytics.")
                         .description("""
                                 Management operations live under `/api/v1` and require an API key in the `X-API-Key` \
-                                header. The redirect, `GET /{code}`, is public.
+                                header. The redirect, `GET /{code}`, is public. Operator operations live under \
+                                `/api/v1/operator` and require an operator key in the `X-Operator-Key` header instead.
 
                                 Every error is an RFC 9457 problem detail with content type \
                                 `application/problem+json`. The `type` member is the stable identifier for clients \
@@ -64,7 +67,20 @@ public class OpenApiConfig {
                                 The link keeps working for a short grace period after its idle deadline, 10 minutes \
                                 by default, so that visits still being stored are not missed. A visit in the last \
                                 moments of the grace period may not count. The grace period does not apply to \
-                                `expiresAt`."""))
+                                `expiresAt`.
+
+                                **Blocked links.** An operator of the service can block a link that you own, or \
+                                everything your API key has created or creates later. A blocked link does not \
+                                redirect: its short URL returns the same 410 as an expired or deleted link. Its owner \
+                                sees the `status` value `blocked` in the link's details, and can still read its \
+                                details and statistics and delete it. A blocked API key still authenticates and can \
+                                create links, but they are blocked from the start.
+
+                                An operator can also remove a block. The link then redirects again, unless its \
+                                `expiresAt` has passed, it had already expired when it was blocked, or its owner \
+                                deleted it. Time spent blocked never makes a link expire through lack of use: when \
+                                the last block on an unexpired link with idle expiry is removed, its idle period \
+                                starts again in full."""))
                 // Set explicitly, because springdoc would otherwise use the request's Host header.
                 .addServersItem(new Server().url(properties.publicBaseUrl()))
                 .addTagsItem(new Tag().name("Links")
@@ -73,6 +89,11 @@ public class OpenApiConfig {
                         .description("Click analytics for a link. Requires an API key."))
                 .addTagsItem(new Tag().name("Redirects")
                         .description("Public redirects from short codes to long URLs."))
+                .addTagsItem(new Tag().name("Operators")
+                        .description("Block and unblock links and API keys, and look up their blocks. Requires an "
+                                + "operator key. An API key does not work here, and an operator key does not work on "
+                                + "any other operation. If the service has no operator key configured, every one of "
+                                + "these operations returns 401."))
                 .components(components());
     }
 
@@ -95,6 +116,11 @@ public class OpenApiConfig {
                         .type(SecurityScheme.Type.APIKEY).in(SecurityScheme.In.HEADER).name("X-API-Key")
                         .description("The caller's API key. It identifies the owner of links and is rate-limited "
                                 + "separately from other keys."))
+                .addSecuritySchemes(OPERATOR_KEY_SCHEME, new SecurityScheme()
+                        .type(SecurityScheme.Type.APIKEY).in(SecurityScheme.In.HEADER).name("X-Operator-Key")
+                        .description("An operator's key. It authorizes blocking, unblocking and looking up blocks, "
+                                + "and nothing else. Each operator key has a configured name, which is stored in the "
+                                + "record of every action taken with it. It is not an API key."))
                 .addParameters("RequestId", new Parameter().name(RequestIds.HEADER).in("header").required(false)
                         .description("An optional request id for correlating logs. It is reused if it matches the "
                                 + "pattern. Otherwise a new id is generated; it never causes an error.")
@@ -144,7 +170,8 @@ public class OpenApiConfig {
                 "No link has this code. This includes values that do not have the shape of a code, unless the "
                         + "path itself is rejected with 400."));
         components.addResponses("LinkGone", problem(
-                "The link has expired, at its `expiresAt` or through lack of use, or was deleted."));
+                "The link has expired, at its `expiresAt` or through lack of use, was deleted, or is blocked by an "
+                        + "operator. The response is the same in every case and does not show which one applies."));
         components.addResponses("NotAcceptable", problem(
                 "The request's `Accept` header does not allow `application/json`."));
         components.addResponses("ContentTooLarge", problem("The request body is larger than 16 KB."));
@@ -160,7 +187,37 @@ public class OpenApiConfig {
                 "An unexpected error occurred. The response reveals no internal details."));
         components.addResponses("ServiceUnavailable", retryable(
                 "The database is unavailable or too slow, or too many statistics requests are running."));
+        addOperatorResponses(components);
         return components;
+    }
+
+    private static void addOperatorResponses(Components components) {
+        components.addResponses("InvalidOperatorAction", response(
+                "The body is not readable JSON (`malformed-request`), or the target or the reason is missing or "
+                        + "invalid (`validation-error`). Nothing was changed or recorded. The body is validated "
+                        + "before the target is looked up, so an invalid reason gets 400 whether or not the target "
+                        + "exists.",
+                new JsonSchema().oneOf(List.of(ref("ValidationProblem"), ref("MalformedRequestProblem")))));
+        components.addResponses("InvalidOperatorLookup", response(
+                "The query parameter that identifies the link or key is missing or empty.",
+                ref("ValidationProblem")));
+        components.addResponses("OperatorUnauthorized", problem(
+                "The `X-Operator-Key` header is missing or its key is invalid. An API key is not accepted instead. "
+                        + "Nothing was changed. The operator key is checked before the rest of the request, so the "
+                        + "response is the same whether or not the link or key exists."));
+        components.addResponses("OperatorLinkNotFound", problem(
+                "No link has this code. Nothing was changed or recorded."));
+        components.addResponses("KeyNotFound", problem(
+                "No API key has this name. Nothing was changed or recorded."));
+        components.addResponses("OperatorContentTooLarge", problem(
+                "The request body is larger than 16 KB. Nothing was changed."));
+        components.addResponses("OperatorUnsupportedMediaType", problem(
+                "The request body's content type is not `application/json`. Nothing was changed."));
+        components.addResponses("OperatorServiceUnavailable", retryable(
+                "The database is unavailable or too slow, or another action on the same target is still running. A "
+                        + "block or unblock is not confirmed. In rare cases it has still taken effect, because only "
+                        + "the database's reply was lost. Look up the target to check, or repeat the action, which "
+                        + "is harmless."));
     }
 
     private static ApiResponse problem(String description) {
@@ -186,7 +243,8 @@ public class OpenApiConfig {
 
     private static Schema<?> problemSchema() {
         Schema<Object> type = type("string").format("uri")
-                .description("Identifies the kind of problem. Stable across releases.");
+                .description("Identifies the kind of problem. Stable across releases. Only operator operations return "
+                        + "`key-not-found`.");
         type.setEnum(Arrays.stream(ProblemType.values()).<Object>map(ProblemType::urn).toList());
         return type("object").description("An RFC 9457 problem detail.")
                 .addProperty("type", type)

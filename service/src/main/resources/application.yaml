@@ -6,6 +6,13 @@ shortener:
   visitor-hash-salt: ${SHORTENER_VISITOR_HASH_SALT:}
   # Comma-separated name:key entries.
   api-keys: ${SHORTENER_API_KEYS:}
+  operator:
+    # Comma-separated name:key entries that may block and unblock links and API keys. No API key may
+    # be reused here. Empty means that nobody can.
+    keys: ${SHORTENER_OPERATOR_KEYS:}
+    # Unblocking an API key restarts the idle period of its links. If that takes longer than this, it
+    # is undone and the key stays blocked.
+    unblock-timeout: ${SHORTENER_OPERATOR_UNBLOCK_TIMEOUT:60s}
   # For example 90d. Empty means that links never expire by default.
   default-link-expiry: ${SHORTENER_DEFAULT_LINK_EXPIRY:}
   idle-expiry:
@@ -67,7 +74,7 @@ spring:
   application:
     name: url-shortener
   autoconfigure:
-    # Only API keys authenticate, so no default user or generated password.
+    # Only API and operator keys authenticate, so no default user or generated password.
     exclude: org.springframework.boot.security.autoconfigure.UserDetailsServiceAutoConfiguration
   jackson:
     deserialization:

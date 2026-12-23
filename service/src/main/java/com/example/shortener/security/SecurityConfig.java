@@ -23,9 +23,26 @@ import org.springframework.security.web.firewall.StrictHttpFirewall;
 @Configuration(proxyBeanMethods = false)
 class SecurityConfig {
 
-    /** Management operations: authenticate, then limit the key's rate, then read the body. */
+    /**
+     * Operator operations: authenticate, then read the body. Comes first, because the management chain
+     * claims every path under /api/v1. It has no rate limit, so that a flood cannot hold up a block.
+     */
     @Bean
     @Order(1)
+    SecurityFilterChain operatorChain(HttpSecurity http, OperatorKeys keys, ShortenerProperties properties)
+            throws Exception {
+        return stateless(http, (request, response, exception) -> OperatorKeyFilter.refuse(request, response))
+                .securityMatcher("/api/v1/operator/**")
+                .addFilterBefore(new OperatorKeyFilter(keys), AnonymousAuthenticationFilter.class)
+                .addFilterBefore(new BodyLimitFilter((int) properties.requestBodyLimit().toBytes()),
+                        AnonymousAuthenticationFilter.class)
+                .authorizeHttpRequests(requests -> requests.anyRequest().authenticated())
+                .build();
+    }
+
+    /** Management operations: authenticate, then limit the key's rate, then read the body. */
+    @Bean
+    @Order(2)
     SecurityFilterChain managementChain(HttpSecurity http, ApiKeyRepository keys, ApiKeyLimitFilter limit,
             ShortenerProperties properties) throws Exception {
         return stateless(http, respondWith(ProblemType.UNAUTHORIZED))
@@ -40,7 +57,7 @@ class SecurityConfig {
 
     /** Everything else is public, except that only two Actuator endpoints exist for callers. */
     @Bean
-    @Order(2)
+    @Order(3)
     SecurityFilterChain publicChain(HttpSecurity http, RedirectLimitFilter limit) throws Exception {
         return stateless(http, respondWith(ProblemType.NOT_FOUND))
                 .addFilterBefore(limit, AuthorizationFilter.class)

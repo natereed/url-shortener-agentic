@@ -10,14 +10,16 @@ import java.util.Locale;
 record LinkDetailsResponse(
         @JsonUnwrapped LinkResponse link,
 
-        @Schema(requiredMode = RequiredMode.REQUIRED, allowableValues = {"active", "expired", "deleted"},
+        @Schema(requiredMode = RequiredMode.REQUIRED, allowableValues = {"active", "expired", "deleted", "blocked"},
                 description = """
                         The link's state when the response was produced:
 
                         - `active`: it redirects. This includes the grace period after `idleExpiresAt`.
                         - `expired`: its `expiresAt` has been reached, or it has idle expiry and was not visited \
                         before its idle deadline and the grace period had passed.
-                        - `deleted`: its owner deleted it. This takes precedence over `expired`.""")
+                        - `deleted`: its owner deleted it. This takes precedence over `blocked` and `expired`.
+                        - `blocked`: an operator of the service blocked the link or the API key that owns it, so it \
+                        does not redirect. This takes precedence over `expired`. Added in version 1.2.""")
         String status) {
 
     static LinkDetailsResponse of(Link link, String publicBaseUrl) {

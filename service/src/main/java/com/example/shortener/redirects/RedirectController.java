@@ -79,8 +79,8 @@ class RedirectController {
                         schema = @Schema(type = "string", format = "uri", maxLength = 2048,
                                 pattern = OpenApiConfig.LONG_URL_PATTERN)),
                 @Header(name = "Cache-Control", required = true,
-                        description = "Prevents caching, so later clicks are counted and deletion or expiry takes "
-                                + "effect immediately.",
+                        description = "Prevents caching, so later clicks are counted and deletion, expiry or a block "
+                                + "takes effect immediately.",
                         schema = @Schema(type = "string", _const = "no-store"))
             })
     @ApiResponse(responseCode = "400", ref = OpenApiConfig.RESPONSES + "MalformedPath")

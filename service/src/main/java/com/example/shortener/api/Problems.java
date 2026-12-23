@@ -38,6 +38,7 @@ public final class Problems {
     private static ProblemType typeOf(LinkException.Reason reason) {
         return switch (reason) {
             case NOT_FOUND -> ProblemType.LINK_NOT_FOUND;
+            case KEY_NOT_FOUND -> ProblemType.KEY_NOT_FOUND;
             case GONE -> ProblemType.LINK_GONE;
             case ALIAS_TAKEN -> ProblemType.ALIAS_TAKEN;
             case IDEMPOTENCY_IN_PROGRESS -> ProblemType.IDEMPOTENCY_IN_PROGRESS;
@@ -70,9 +71,9 @@ public final class Problems {
             return true;
         }
         for (Throwable cause = exception; cause != null; cause = cause.getCause()) {
-            // Connection, resource, cancelled-query or shutdown, and system errors.
+            // Connection, resource, cancelled-query or shutdown, system and lock-timeout errors.
             if (cause instanceof SQLException sql && sql.getSQLState() != null
-                    && sql.getSQLState().matches("(08|53|57|58).*")) {
+                    && sql.getSQLState().matches("(08|53|57|58).*|55P03")) {
                 return true;
             }
         }

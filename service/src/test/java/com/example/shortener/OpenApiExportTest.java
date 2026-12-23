@@ -20,7 +20,7 @@ import tools.jackson.databind.JsonNode;
 class OpenApiExportTest extends IntegrationTest {
 
     @Test
-    @DisplayName("FR-56, NFR-32, CR-43, CR-48: the document covers every operation in the contract")
+    @DisplayName("FR-56, NFR-32, CR-43, CR-48, SR-23: the document covers every operation in the contract")
     void exportsAndMatchesContract() throws Exception {
         HttpResponse<String> response = get("/v3/api-docs", "Host", "evil.example");
         assertThat(response.statusCode()).isEqualTo(200);
@@ -44,8 +44,10 @@ class OpenApiExportTest extends IntegrationTest {
                 JsonNode actual = generated.at("/paths").path(path.getKey()).path(method);
                 assertThat(actual.path("operationId").asString("")).isEqualTo(name);
                 assertThat(actual.get("tags")).as(name).isEqualTo(expected.get("tags"));
-                assertThat(actual.path("security").findValues("ApiKeyAuth")).as(name)
-                        .hasSameSizeAs(expected.get("security").findValues("ApiKeyAuth"));
+                for (String scheme : List.of("ApiKeyAuth", "OperatorKeyAuth")) {
+                    assertThat(actual.path("security").findValues(scheme)).as(name)
+                            .hasSameSizeAs(expected.get("security").findValues(scheme));
+                }
                 assertThat(parameters(generated, actual)).as(name).isEqualTo(
                         union(parameters(contract, expected), parameters(contract, path.getValue())));
                 assertThat(actual.get("responses").propertyNames()).as(name)
@@ -61,10 +63,14 @@ class OpenApiExportTest extends IntegrationTest {
                 compared.add(name);
             }
         }
-        assertThat(compared).containsExactlyInAnyOrder("createLink", "getLink", "deleteLink", "getLinkStats", "followLink");
+        assertThat(compared).containsExactlyInAnyOrder("createLink", "getLink", "deleteLink", "getLinkStats", "followLink",
+                "getLinkBlocks", "blockLink", "unblockLink", "getKeyBlocks", "blockKey", "unblockKey");
+        assertThat(generated.get("paths").propertyNames())
+                .containsExactlyInAnyOrderElementsOf(contract.get("paths").propertyNames());
 
         for (String schema : List.of("CreateLinkRequest", "Link", "LinkDetails", "Problem", "ValidationProblem",
-                "FieldError", "LinkStats", "DailyClicks", "ReferrerClicks")) {
+                "FieldError", "LinkStats", "DailyClicks", "ReferrerClicks",
+                "LinkBlockRequest", "KeyBlockRequest", "LinkBlocks", "KeyBlocks", "BlockRecord")) {
             assertThat(members(generated, schema, "properties")).as(schema)
                     .isEqualTo(members(contract, schema, "properties"));
             assertThat(members(generated, schema, "required")).as(schema)
@@ -85,6 +91,16 @@ class OpenApiExportTest extends IntegrationTest {
         }
         assertThat(generated.at("/components/schemas/Problem/properties/type/enum"))
                 .containsExactlyInAnyOrderElementsOf(contract.at("/components/schemas/Problem/properties/type/enum"));
+        for (String schema : List.of("LinkDetails", "LinkBlocks")) {
+            assertThat(generated.at("/components/schemas/" + schema).findValue("status").get("enum")).as(schema)
+                    .containsExactlyInAnyOrderElementsOf(contract.at("/components/schemas/LinkStatus/enum"));
+        }
+        assertThat(generated.at("/components/schemas/BlockRecord/properties/action/enum")).containsExactlyInAnyOrderElementsOf(
+                contract.at("/components/schemas/BlockRecord/properties/action/enum"));
+        for (String member : List.of("type", "in", "name")) {
+            String pointer = "/components/securitySchemes/OperatorKeyAuth/" + member;
+            assertThat(generated.at(pointer)).as(pointer).isEqualTo(contract.at(pointer));
+        }
     }
 
     private static Set<String> parameters(JsonNode document, JsonNode holder) {
