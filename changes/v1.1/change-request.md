@@ -1,175 +1,165 @@
-# Change requirements: URL shortener 1.1
+# Change request: URL shortener 1.1
 
-This document turns the 1.1 request into testable changes to the released service (1.0). `FR-n` and `NFR-n` refer to the baseline `requirements.md`, and `M-n` to its threat model. Every baseline requirement not named here stays in force unchanged.
+This document turns the 1.1 request into changes to the released service. FR-n and NFR-n refer to the baseline `requirements.md`. Anything not mentioned here stays as the baseline describes it. Values marked *(assumed)* are not in the request and are explained under Assumptions or Open questions.
 
 **Terms**
 
-- **Fixed expiry:** the time in a link's `expiresAt`, whether the client sent it or it came from the configured default (FR-9).
-- **Idle period:** `idleExpiryDays` × 24 hours.
-- **Visit:** a `GET /{code}` request answered with 302, whether or not its click event is stored.
-- **Idle deadline:** the time of the link's latest visit, or its creation time if it has none, plus the idle period.
+- **Fragment:** the part of a URL from the first `#` onwards.
 - **Idle link:** a link created with `idleExpiryDays`.
+- **Visit:** a `GET /{code}` request that is answered with 302. Its time is the time of the redirect.
+- **Idle deadline:** the time of the latest visit, or of creation if there is none, plus `idleExpiryDays` periods of 24 hours.
+- **Grace period:** a configured time after the idle deadline during which the link still works.
+- **Stop time:** the idle deadline plus the grace period, or `expiresAt` if that is earlier.
 
-## What the baseline does today
+## Change requirements
 
-These facts from the code affect the requirements below.
+### Links that differ in their fragment (bug)
 
-- The fragment is removed before URLs are compared (FR-16), so the reported bug is specified behaviour. The baseline's open question 2 predicted it. FR-16 itself must change.
-- Two existing tests assert the faulty behaviour: `CreateLinkTest.returnsDuplicate`, and three rows of `UrlPolicyTest.normalizes`.
-- The rule for whether a link is active exists twice: in `Link.status`, used by redirects and details, and again in the SQL of the duplicate check. It has no single owner yet.
-- Existing tests check that the create response has exactly five fields, and that details equal that response plus `status`.
+- CR-1: Two create requests without an alias, from the same API key, whose URLs differ only in their fragment produce two links with different codes. Each redirects to its own URL. *Changes FR-16, which removes the fragment, and so changes which links match under FR-10. Replaces baseline open question 2.*
+- CR-2: A create request without an alias for the same URL, fragment included, as an active link without an alias of the same key returns that link with 200 and creates nothing. Concurrent requests still produce one link. *Preserves FR-10 and NFR-19.*
+- CR-3: Fragments are compared exactly as submitted, including letter case and percent-encoding. The scheme, host and default port are still normalized, and the path and query are still compared unchanged. *Changes FR-16 for the fragment only.*
+- CR-4: CR-1 to CR-3 also hold when the existing link was created by version 1.0. For example, if 1.0 created a link for `/guide#install`, a request for `/guide#troubleshooting` or `/guide` creates a new link, and a request for `/guide#install` returns the existing one. *Extends FR-10 and FR-16 to existing data.*
+- CR-5: Every link that exists before the upgrade keeps its code, destination, owner, creation time, expiry, deletion state and clicks. *Preserves FR-26, FR-31, FR-49 and NFR-18.*
 
-## Requirements
+### One owner for a link's state (refactor)
 
-### 1. Links to different fragments
+- CR-6: One component decides whether a link is active, expired or deleted. The redirect, the link details and the duplicate check all use its decision, so they agree about the same link at the same moment. *Preserves FR-10, FR-11, FR-28, FR-29 and FR-32.*
+- CR-7: This step changes no observable behaviour. The tests that exist when the step starts pass without being edited. *Preserves all FRs and NFR-30.*
 
-- CR-1: When a request has no alias, and the same key's active generated-code links for that URL all have a different fragment, the service creates a new link and returns 201. *Changes FR-16; narrows the match in FR-10.*
-- CR-2: A URL with a fragment and the same URL without one are different for the duplicate check, in either order of creation. *Changes FR-16.*
-- CR-3: Repeating a create request with the same URL, including the fragment, returns the existing active link with 200 and creates nothing. *Preserves FR-10.*
-- CR-4: Fragments are compared character by character, with no change of case or decoding. The scheme, host, default port, path and query are compared as before. *Changes FR-16 for the fragment only.*
-- CR-5: CR-1 to CR-4 also hold when the existing link was created by 1.0. An exact repeat of its URL returns that link, and a different fragment gets a new one. *Extends FR-10 and FR-16 to existing data.*
-- CR-6: CR-5 also holds for links that a 1.0 instance creates after the database is upgraded, while old and new instances run side by side. *Extends FR-10 and NFR-19.*
-- CR-7: The upgrade changes no existing link's code, `url`, `createdAt`, `expiresAt`, deletion time, owner or clicks. *Preserves FR-26, FR-31, FR-49 and NFR-18.*
-- CR-8: Concurrent create requests for the same URL and fragment by one key still produce one link, including across instances. Concurrent requests for different fragments produce one link per fragment. *Preserves FR-10 and NFR-19.*
+The baseline applies the active/expired rule in two places: `Link.status`, used by redirects and details, and the query in `LinkRepository.findActiveDuplicate`. The impact analysis should confirm this.
 
-### 2. One owner for a link's state
+### Creating a link with idle expiry
 
-- CR-9: One component decides whether a link is active, expired or deleted. Redirects, link details and the duplicate check all use its decision, and no other code repeats the rule. *Preserves FR-10, FR-11, FR-28, FR-29 and FR-32.*
-- CR-10: This step changes no observable behaviour. The test suite as it stands after item 1 passes without edits, before any item 3 behaviour is added. *Preserves all FRs and NFRs.*
+- CR-8: `POST /api/v1/links` accepts an optional `idleExpiryDays`, a whole number from 1 to 365, with or without an alias. The link is created with that setting. *Extends FR-1 and FR-3.*
+- CR-9: An `idleExpiryDays` that is below 1, above 365, not whole, or not a JSON number is rejected with 400, and the error names the field. If other fields are also invalid, all are reported together. *Extends FR-55.*
+- CR-10: An absent or `null` `idleExpiryDays` means no idle expiry. Such links, including all links created before the upgrade, never expire through lack of use. *Preserves FR-7, FR-9 and FR-28.*
+- CR-11: `idleExpiryDays` is part of the body that is compared for an `Idempotency-Key`. Reusing the key with a different `idleExpiryDays` gives 422, and an identical retry returns the original status and body. *Extends FR-17 and FR-18.*
+- CR-12: An idempotent create completed by version 1.0 and retried unchanged after the upgrade, within the retention period, still returns its original status and body. *Preserves FR-17.*
+- CR-13: If a create request matches an active link under CR-2 but has a different `idleExpiryDays`, or none, the existing link is returned with 200 and its idle setting and deadline are unchanged *(assumed)*. *Extends FR-10.*
 
-### 3. Links that expire when unused
+### When an idle link expires
 
-**Creating**
+- CR-14: Before its first visit, an idle link's idle deadline is its creation time plus `idleExpiryDays` × 24 hours. *Extends FR-28.*
+- CR-15: Each visit moves the idle deadline to the time of that visit plus `idleExpiryDays` × 24 hours. *Extends FR-26 and FR-37.*
+- CR-16: Visits may be stored late or out of order, by one or several instances. An earlier visit never moves the idle deadline back. *Extends NFR-19.*
+- CR-17: An idle link stays active until its stop time and is expired from that moment. During the grace period it still redirects, and such a visit restarts the period like any other. *Extends FR-26 and FR-28.*
+- CR-18: The grace period is the same for all idle links. It is configurable without rebuilding, and defaults to 10 minutes. An invalid value stops the service at startup with a message that names the setting. *Extends NFR-28.*
+- CR-19: If an idle link also has an `expiresAt`, it expires at whichever comes first. A visit never extends it past `expiresAt`, and the grace period does not apply to `expiresAt`. *Preserves FR-7 and FR-28.*
+- CR-20: An idle link that has expired stays expired. A later visit gets 410, records no click and does not restart the period. *Extends FR-28; preserves FR-37.*
+- CR-21: A visit that happened before the stop time but is stored after it does not make the link active again. *Extends FR-28; protects FR-10 and FR-11, because a new link for the same URL may already exist.*
+- CR-22: A link that expired through lack of use behaves like any other expired link:
+  - its redirect returns the same 410 problem type
+  - its alias or code is never released
+  - it never matches the duplicate check
+  - its details and statistics stay available to its owner
+  - it can still be deleted, and `deleted` takes precedence.
 
-- CR-11: `POST /api/v1/links` accepts an optional `idleExpiryDays`, a whole JSON number from 1 to 365, with or without an alias. A valid request that creates a link returns 201 and stores the setting. *Extends FR-1 and FR-3.*
-- CR-12: An `idleExpiryDays` that is below 1, above 365, fractional or not a JSON number (including a string such as `"30"`) gets 400 `validation-error` naming `idleExpiryDays`. *Extends FR-55.*
-- CR-13: An absent or `null` `idleExpiryDays` creates a link without idle expiry. *Extends the baseline's rule for `null`.*
-- CR-14: `idleExpiryDays` is part of the body for idempotent retries. The same `Idempotency-Key` and body replay the original response, and a different `idleExpiryDays` gets 422. *Extends FR-17 and FR-18.*
-- CR-15: An `Idempotency-Key` recorded by 1.0 still replays its original status and body after the upgrade, for the rest of its retention period, when the same body without `idleExpiryDays` is sent. *Preserves FR-17.*
+  *Extends FR-6, FR-11, FR-28, FR-32, FR-33 and FR-49 to the new kind of expiry.*
 
-**Expiring**
+### Showing idle expiry
 
-- CR-16: An idle link expires when the current time reaches its idle deadline. From then on, `GET /{code}` returns 410 `link-gone`. *Extends FR-28 and the definition of an active link.*
-- CR-17: Each visit to an active idle link restarts the idle period from the time of that visit. *New; extends FR-26.*
-- CR-18: A link with both an idle period and a fixed expiry expires at whichever comes first. No visit extends it past its `expiresAt`. *Extends FR-7, FR-9 and FR-28.*
-- CR-19: Once an idle link has expired, it never becomes active again, whatever requests follow. *New; extends FR-28.*
-- CR-20: Only visits restart the idle period. Responses of 404, 410, 429 and 5xx, `HEAD` requests, and details, statistics and create requests do not. *New; consistent with FR-37.*
-- CR-21: An expired idle link never matches the duplicate check, so the same request creates a new link with 201. *Extends FR-11.*
-- CR-22: An expired idle link keeps its code, details, statistics and stored clicks, and its owner can still delete it. *Extends FR-6, FR-32, FR-33, FR-49 and NFR-18.*
+- CR-23: The details of an idle link show its `idleExpiryDays` and the time at which it will expire if it is not visited again. That time is the idle deadline, or `expiresAt` if that is earlier, and never includes the grace period. *Extends FR-31.*
+- CR-24: `expiresAt` keeps its meaning, the fixed expiry. It is not changed by visits, and is `null` for an idle link that has no fixed expiry. *Preserves FR-1, FR-7 and FR-31.*
+- CR-25: `status` in the details agrees with the redirect. It is `active` until the stop time, including during the grace period, and `expired` from then on. *Extends FR-32.*
+- CR-26: The 200 and 201 responses to a create request show the two CR-23 values if the link they return is an idle link *(assumed)*. *Extends FR-1 and FR-10.*
+- CR-27: For a link without idle expiry, the create and details responses have exactly the fields they have in 1.0 *(assumed)*. *Preserves FR-1 and FR-31.*
 
-**Showing**
+### Reliability of idle expiry
 
-- CR-23: Details of an idle link include `idleExpiryDays` with the value that was set. *Extends FR-31.*
-- CR-24: Details of an active idle link include `idleExpiresAt`, the UTC time at which it will expire if it gets no more visits. This is the earlier of its idle deadline and its `expiresAt`. *Extends FR-31.*
-- CR-25: `status` is `expired` for a link that expired through disuse, and `deleted` still takes precedence. No new status value is added. *Extends FR-32.*
-- CR-26: In normal operation, `idleExpiresAt` reflects a visit within 5 seconds. *Extends NFR-23.*
+- CR-28: A redirect of an idle link never waits for a write. It still returns 302 when storing visits or clicks is slow or failing, provided the link itself can be read. *Preserves NFR-12.*
+- CR-29: A visit restarts the idle period even if its click event is dropped because the queue is full, because its batch failed to insert, or because recording the click failed. *Extends FR-39 and NFR-14, whose click handling is unchanged.*
+- CR-30: If visits cannot be stored for less than the grace period, and the instance keeps running, no link expires early as a result. The visits are stored once storage works again. *Extends NFR-12 and NFR-14.*
+- CR-31: On graceful shutdown, visits not yet stored are written before exit, within the existing drain limit. *Extends NFR-13.*
+- CR-32: An instance crash loses at most the visits that this instance had not yet stored. Links, settings and visits already stored are unaffected, and any later visit before the stop time restarts the period in full. *Extends the baseline assumption that a crash loses clicks in memory.*
+- CR-33: In normal operation, the effect of a visit appears in the link details within 5 seconds *(target assumed)*. *Extends NFR-23.*
+- CR-34: Visits served by any instance count for the link on every instance once stored. *Extends NFR-19.*
+- CR-35: Redirects of idle links meet the existing latency targets: p95 of at most 50 ms and p99 of at most 100 ms, at 500 redirects per second with one million links. *Preserves NFR-20.*
+- CR-36: Idle expiry stores and logs no new data about visitors beyond the time of a link's latest visit. *Preserves NFR-9, NFR-10 and NFR-25.*
 
-**Reliability**
+### Upgrading
 
-- CR-27: A redirect of an idle link never waits for a database write. It returns 302 while the link is active, even when writes are slow or failing. *Preserves NFR-12.*
-- CR-28: While no instance crashes, an idle link that received a visit less than one idle period ago, and has not reached its fixed expiry, is never treated as expired. This applies to redirects, details and the duplicate check. *New; extends FR-26.*
-- CR-29: CR-28 holds when the visit's click event was dropped, whether because the queue was full or because inserts failed. *New; narrows the effect of FR-39 and NFR-14.*
-- CR-30: CR-28 holds when recording the visit is delayed. *New; extends NFR-12.*
-- CR-31: CR-28 holds when consecutive visits are served by different instances sharing the database. *Extends NFR-19.*
-- CR-32: A graceful shutdown that completes within its configured limit loses no visit's effect on the idle period. *Extends NFR-13.*
-- CR-33: An instance crash can lose only the effect of visits that were not yet stored. The link may then expire as if those visits had not happened, but never earlier than that. *New; extends the baseline's assumption on click loss.*
-- CR-34: The design and the operations guide state how CR-28 to CR-32 are ensured and what a crash or a forced stop can lose, including the longest normal interval of visits at risk. *New.*
-- CR-35: Redirects of idle links meet the existing target: server-side p95 of at most 50 ms and p99 of at most 100 ms, at 500 per second on one instance with one million links. *Extends NFR-20.*
+- CR-37: The upgrade from a 1.0 database that holds links, clicks and idempotency records happens at startup and needs no manual data step. It uses new migrations only; released ones are not edited. *Preserves NFR-18 and the schema constraint.*
+- CR-38: The upgrade succeeds with default settings on a database with one million links and one million clicks *(size assumed, matching NFR-20 and NFR-22)*. *Extends NFR-20's data size to upgrades.*
+- CR-39: Version 1.0 instances keep serving creates, redirects, details, deletions and statistics correctly, by 1.0's rules, against the upgraded database during a rolling deployment. *Preserves NFR-19.*
+- CR-40: Links that 1.0 instances create after the database is upgraded also follow CR-1 to CR-3 once all instances run 1.1. *Extends CR-4 to the deployment period.*
 
-### 4. Upgrade, tests and documentation
+### Encoded slashes
 
-**Upgrade**
+- CR-41: A path that contains an encoded slash, such as `/a%2Fb`, still gets 400 with problem type `malformed-request`. *Preserves FR-54 and current behaviour.*
+- CR-42: Any other value that cannot be a code still gets 404. *Preserves FR-27 and FR-35.*
+- CR-43: The API contract and the README state both rules without contradiction, and the contract lists the 400 response for each operation that has a code in its path. *Changes the documentation of FR-27, FR-35 and FR-56 only.*
 
-- CR-36: Starting 1.1 on a 1.0 database that holds links in every state, clicks and idempotency records applies the new migrations successfully. V1 to V4 stay unchanged. *Preserves NFR-18.*
-- CR-37: The upgrade completes with the default configuration on a database with one million links and one million clicks. *New; uses the volume in NFR-20 and NFR-22.*
-- CR-38: Running 1.0 instances keep creating, redirecting, reading and deleting links during and after the database upgrade, so a rolling deployment needs no downtime. *New; extends NFR-19.*
-- CR-39: Links created before the upgrade have no idle period and never expire through disuse. *Preserves FR-9 and FR-28.*
+### Tests and documentation
 
-**Tests**
+- CR-44: A named regression test reproduces the reported fragment bug. It fails on the released version and passes with the fix. *Extends NFR-31.*
+- CR-45: Automated tests upgrade a populated 1.0 database and check CR-4, CR-5, CR-10 and CR-12 on it. *Extends NFR-30.*
+- CR-46: Every CR with testable service behaviour, and every new threat mitigation, is covered by at least one test that names its id. `mvn verify` passes. *Extends NFR-30 and NFR-31.*
+- CR-47: The load tests are run, and the test report gives the measured redirect p95 and p99 against the NFR-20 targets, before and after idle expiry was added. The "after" run includes redirects of idle links. If a "before" figure cannot be measured, the report says why. *Extends NFR-20.*
+- CR-48: The API contract and the published OpenAPI document describe `idleExpiryDays`, the new response fields, the new meaning of `expired` and the fragment rule. The automated contract check still passes. *Extends FR-56 and NFR-32.*
+- CR-49: The README describes the fragment rule, idle expiry and the grace-period setting. Its example requests work against `docker compose up`. *Extends NFR-29.*
+- CR-50: The operations guide explains:
+  - that a link in use can expire early if visits cannot be stored for longer than the grace period, and how to recognise this
+  - what a crash can lose
+  - how to choose the grace period, and the effect of changing it
+  - the new migrations and the order of a rolling upgrade.
 
-- CR-40: A regression test reproduces the reported bug: it fails on the released 1.0 code and passes with the fix. *Extends NFR-31.*
-- CR-41: `mvn verify` includes tests that upgrade a database already holding 1.0 data and check CR-5, CR-7, CR-15 and CR-39. *Extends NFR-30.*
-- CR-42: Every requirement in this document, and every mitigation for a risk identified in this change, is covered by at least one named test. Requirements about documents or manual runs are covered by a recorded check instead. *Extends NFR-31.*
-- CR-43: The load tests are run, and the test report gives measured redirect p95 and p99 against the NFR-20 targets, before and after item 3. If a "before" run is not possible, the report says why. *Extends NFR-20.*
-
-**Documentation**
-
-- CR-44: The API contract and the published OpenAPI document describe the new fragment comparison, `idleExpiryDays`, `idleExpiresAt` and idle expiry, and they agree with each other. *Extends FR-56 and NFR-32.*
-- CR-45: The README and the operations guide describe the new behaviour, the upgrade and the crash loss in CR-33. *New.*
-- CR-46: The contract and the README say that a path with an encoded slash, such as `/a%2Fb`, gets 400 `malformed-request`, and that other values that cannot be a code get 404. The contract no longer contradicts itself on this. *Corrects the documentation of FR-27 and FR-54.*
-- CR-47: The service still answers 400 `malformed-request` to `/a%2Fb`. *Preserves current behaviour and M-29.*
-- CR-48: The documented example requests work against `docker compose up` on a clean checkout. *Preserves NFR-29.*
+  *Extends NFR-28 and the accepted loss described in the baseline.*
 
 ## Unchanged behaviour
 
-Existing clients rely on the following, and it must stay as it is.
+Existing clients rely on the following, and it must stay:
 
-- **Existing links.** Every code already issued keeps its destination and state. This includes links whose creator received the wrong link because of the bug.
-- **Requests without `idleExpiryDays`.** They have the same statuses, response fields and expiry as in 1.0, apart from the fragment fix. Details of a link without idle expiry have exactly the 1.0 fields.
-- **Create response.** It keeps its five fields: `code`, `shortUrl`, `url`, `createdAt` and `expiresAt` (FR-1).
-- **Meaning of `expiresAt`.** It remains the fixed expiry and never moves (FR-7 to FR-9).
-- **Duplicate check.** Apart from the fragment, URL comparison is unchanged. Links with an alias, other keys' links, and expired or deleted links never match (FR-10, FR-11).
-- **Idempotent retries.** They are checked first, replay the original response even after expiry or deletion, and are scoped to the API key (FR-17 to FR-20).
-- **Redirects.** They return 302 with the URL exactly as submitted, including its fragment, and `Cache-Control: no-store` (FR-26, FR-30). Unknown codes give 404, and expired or deleted links give 410 (FR-27 to FR-29).
-- **Privacy of link state.** 404 and 410 redirect responses reveal no expiry or visit times (M-17). Another key's link looks like a missing one (FR-36).
-- **Codes and aliases.** Generation, reserved words and permanent reservation are unchanged (FR-3 to FR-6, FR-21 to FR-25).
-- **Clicks and statistics.** Figures, periods, the bounded queue, and the counting of dropped clicks are unchanged (FR-37 to FR-49).
-- **Personal data.** No new visitor data is stored. Raw IP addresses, user agents and full referrers still never are (NFR-9, NFR-10).
-- **Authentication, rate limits and error format** (FR-50 to FR-55), including every existing problem `type`.
-- **Existing metrics, log messages and configuration settings** keep their names, meanings and defaults (NFR-24, NFR-28).
-- **Stack and architecture decisions** that the request does not change.
+- **Operations:** the five operations, their paths, required inputs, success statuses and existing fields. Clients need to send nothing new.
+- **Existing links:** codes, aliases, destinations, expiry and ownership. Codes are never reused (FR-6).
+- **Redirects:** 302 with the URL exactly as submitted, `Cache-Control: no-store`, 404 for unknown codes, and 410 for expired or deleted links (FR-26 to FR-30).
+- **Fixed expiry:** `expiresAt` and the configured default expiry work as before, to the moment and without a grace period (FR-7 to FR-9).
+- **Duplicate rule:** apart from the fragment, the comparison is the same. It is still limited to active links without an alias that belong to the same key (FR-10, FR-11).
+- **Idempotency:** scope, retention, 409 and 422 behave as before. A replay returns the original response even if the link has since expired (FR-17 to FR-20).
+- **Clicks and statistics:** what is recorded, what may be dropped, how drops are counted, and every figure in the statistics (FR-37 to FR-49). `HEAD` records no click.
+- **Security and privacy:** API-key checks, identical 404s for other keys' links, rate limits, and the personal data that is never stored or logged (FR-36, FR-50 to FR-53, NFR-1 to NFR-11).
+- **Errors:** existing problem types and their meanings (FR-54).
+- **Operation:** existing settings and defaults, metrics, health checks and `docker compose up` (NFR-7, NFR-15, NFR-24, NFR-28, NFR-29).
+
+Two existing test methods assert the behaviour that CR-1 removes, so the bug fix must change them: `CreateLinkTest.returnsDuplicate` and the fragment cases in `UrlPolicyTest.normalizes`. This does not conflict with CR-7, which covers only the refactoring step.
 
 ## Assumptions
 
-**Fragments**
-
-- An empty fragment counts as a difference, so `https://example.com/a#` and `https://example.com/a` get different links. The request asks for exact matching.
-- The two existing tests that assert the faulty comparison are changed as part of item 1. "Unedited" in item 2 therefore means the suite as it stands after item 1.
-- A user who received the wrong link under 1.0 shortens the URL again to get a correct one. The rejected URL was never stored, so past cases cannot be repaired.
-
-**Idle expiry**
-
-- A day is exactly 24 hours, not a calendar day, and no time zone applies.
-- The period starts at creation, so a link that is never visited expires one idle period after it was created.
-- As with `expiresAt`, a link is expired at the exact moment of its deadline, not just after it.
-- A whole number written with a decimal point, such as `30.0`, is accepted, because JSON Schema treats it as an integer.
-- The configured default expiry still applies to a link with `idleExpiryDays` but no `expiresAt`. Whichever comes first ends the link.
-- `idleExpiryDays` is set only at creation. There is no configured default for it.
-- For an expired or deleted idle link, details still show `idleExpiryDays`, and `idleExpiresAt` shows the last calculated time.
-- Automated visits count, because the service does not filter bots or link previews.
-- 1.0 ignored `idleExpiryDays` as an unknown field. It is assumed that no client sends it already.
-
-**Operation**
-
-- Instances' clocks are synchronised, as fixed expiry already requires.
-- A visitor who gets 503 during a database outage has not made a visit, so a link can reach its idle deadline during an outage.
-- 1.0 instances know nothing of idle expiry. Clients should use `idleExpiryDays` only once every instance runs 1.1, and a rollback to 1.0 suspends idle expiry. The operations guide says so.
-- A shutdown that is killed or exceeds its limit is treated like a crash (CR-33).
-- Load-test figures are measured on one machine shared by client and server, as in the 1.0 report, so they are indicative.
+- **A visit is what counts as a click.** `HEAD` requests, 404, 410 and 429 responses, detail and statistics requests, and create requests that return an existing link do not restart the idle period. Automated `GET` requests do, because the baseline counts them as clicks.
+- **A day is 24 hours**, not a calendar day, so the deadline does not depend on a time zone.
+- **An empty fragment counts as a difference.** `https://example.com/a#` and `https://example.com/a` get different links.
+- **Past mix-ups are not repaired.** Someone who received the wrong link from 1.0 must shorten the URL again. An idempotent retry of that request still replays the old response until its record expires.
+- **The default expiry also applies to idle links.** If one is configured and the request has no `expiresAt`, the link expires at whichever comes first.
+- **An idle period longer than the time to `expiresAt` is accepted.** The fixed expiry then decides.
+- **Whole numbers are judged by value.** `30.0` is accepted as 30, as JSON Schema's `integer` type does. The string `"30"` is rejected.
+- **`idleExpiryDays` was ignored before.** Version 1.0 ignores unknown fields, so a client that already sends this one will now see it take effect or be validated.
+- **The displayed deadline can be in the past while the link is active**, during the grace period. The documentation explains this.
+- **Field names for the deadline are chosen in the contract.** The request names only `idleExpiryDays`.
+- **Idle expiry is reliable only once all instances run 1.1.** Instances on 1.0 ignore `idleExpiryDays` and do not restart idle periods. Clients should start using it after the deployment is complete.
+- **Instances have roughly synchronized clocks**, with differences well below the grace period.
+- **The grace period is read at startup** and applies to every idle link, including existing ones. All instances should have the same value.
 
 ## Open questions
 
 Each question has a working assumption, so none blocks design or implementation.
 
-1. **Should a `HEAD` request or a link preview keep a link alive?** Assumed: `HEAD` does not, because it records no click today. Previews and bots that send `GET` do, so a link can stay alive without human visitors.
-2. **What should happen when a duplicate request has a different `idleExpiryDays`, or none?** Assumed: the existing link is returned with 200 and its setting is unchanged, as already happens with a different `expiresAt`. A client that sends no `idleExpiryDays` may therefore receive an idle link that the same key created earlier.
-3. **Should returning an existing idle link to a duplicate request restart its idle period?** Assumed: no, because only visits do. The caller may receive a link that is close to expiring, and can check its details.
-4. **Should the create response also show the idle setting?** Assumed: no. The request asks for it only in link details, and an idempotent replay would return an outdated `idleExpiresAt`.
-5. **Is `expiresAt: null` acceptable for a link that has only an idle period?** Assumed: yes. It then means "no fixed expiry", and the documentation says so. Showing a moving time there would change the meaning of an existing field. A client that reads `null` as "never expires" would be wrong for these links only.
-6. **What should an idempotent retry return if 1.0 recorded the wrong link for it?** Assumed: the original response, as FR-17 promises, until the record expires after 24 hours by default. A request with a new key, or none, gets the correct link.
-7. **How much idle-period loss in a crash is acceptable?** Assumed: about the same few seconds of visits that clicks can lose in normal operation. With a minimum period of one day, this matters only for a link whose latest visits all fall in that interval and which then gets no other visit before its earlier deadline.
-8. **Should owners be warned before a link expires through disuse, or be able to restore it?** Assumed: no. They can read `idleExpiresAt`, and an expired link stays expired.
+1. **What should happen when a duplicate request has a different `idleExpiryDays`?** Assumed: the existing link is returned unchanged, as the baseline does for a different `expiresAt`. A client that asked for no idle expiry may therefore receive a link that has one. Creating a separate link instead would avoid this, but would break the rule that the same URL returns the existing link.
+2. **Should create responses also show the idle setting and deadline?** Assumed: yes, for idle links only. The request asks for this only in the details, but without it a client could not see the outcome of question 1 in the response.
+3. **Should responses for other links show the new fields as `null`?** Assumed: no, they are left out, so that existing clients receive exactly what they receive today. The cost is a small inconsistency with `expiresAt`, which is shown as `null`.
+4. **Should a `HEAD` request keep a link alive?** Assumed: no, so that a link checker does not keep unused links active. A client that only ever sends `HEAD` will see the link expire.
+5. **Should previews and bots keep a link alive?** Assumed: yes, because the service cannot reliably tell them from people. Regularly crawled links may never expire.
+6. **What if an operator raises the grace period?** Assumed: links that expired within the added time may work again, because the setting applies to all idle links. This is the one exception to CR-20 and is documented for operators. Preventing it would mean recording each expiry permanently.
+7. **How large are the databases that must be upgraded?** Assumed: up to one million links and one million clicks with default settings. Larger ones may need a longer database timeout during the upgrade, as the operations guide already advises.
+8. **Should owners be warned before a link expires through lack of use?** Assumed: no. They can read the deadline in the link details.
 
 ## Out of scope
 
 - Durable click delivery, such as an outbox, in place of the in-memory queue.
+- A guarantee against early expiry when visits cannot be stored for longer than the grace period, or are lost in a crash.
+- Tracking between instances of each other's state or of what the others have stored.
 - A global counter for multi-region operation.
-- Editing links, including adding, changing or removing `idleExpiryDays` on an existing link.
-- Restoring expired or deleted links, and notifying owners about expiry.
-- Private links, a user interface and key management.
-- A configurable default idle period.
-- Finding or repairing links that were mixed up under 1.0.
-- Changing how the service answers paths with an encoded slash.
-- Filtering bots and link previews.
-- Rate limits shared across instances.
-- Tidying code that these changes do not touch.
+- Adding, changing or removing `idleExpiryDays` or `expiresAt` on an existing link, and reviving expired links.
+- A configurable default for `idleExpiryDays`, or a grace period per link.
+- Private links, a UI and key management.
+- Repairing or merging links that 1.0 returned for the wrong fragment.
+- Changing the 400 response for encoded slashes.
+- Tidying code that these changes do not need to touch.
