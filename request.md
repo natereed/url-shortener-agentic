@@ -1,138 +1,82 @@
-# Request: URL shortener service (greenfield)
+# Request: URL shortener 1.1 (brownfield)
 
-Build a URL shortener service from scratch: an HTTP API that turns long URLs
-into short codes, redirects visitors, and reports click analytics. It must be
-production-grade: secure by default, observable, tested against a real
-database, and runnable locally with one command.
+Improve the URL shortener that is already released and in use. Existing clients,
+links and click history must keep working throughout: this is a change to a
+running system, not a rewrite.
 
-## Goals
+## 1. Bug: links to different sections of a page get mixed up
 
-1. Create short links for long URLs, optionally with a custom alias and an
-   expiry time.
-2. Redirect visitors from a short link to its long URL quickly and reliably.
-3. Record clicks and report analytics per link.
-4. Let the API key that owns a link read its details, delete it and read its
-   statistics.
+Reported by a user of the API:
 
-## Fixed technical decisions
+> I shortened `https://docs.example.com/guide#install` and shared it. Later I
+> shortened `https://docs.example.com/guide#troubleshooting` with the same key and
+> got the *first* link back (200, same code). Everyone I sent the second one to
+> lands on the install section. In our single-page app it's worse: `#/orders` and
+> `#/invoices` are different screens.
 
-These are decided; carry them into the requirements as constraints rather than
-reopening them.
+URLs that differ in their fragment must get different links. Shortening exactly
+the same URL again, fragment included, must still return the existing link.
 
-- **Stack:** Java 25, Spring Boot 4.x, Maven, PostgreSQL 17.
-- **Schema:** managed by Flyway migrations. Hibernate must not create or alter
-  the schema (`ddl-auto` set to `validate` or `none`).
-- **Local run:** `docker compose up` starts Postgres and the service.
-- **Tests:** JUnit 5. Integration tests use Testcontainers with a real Postgres,
-  not H2 or another in-memory stand-in.
-- **API docs:** the service publishes its OpenAPI document with springdoc.
-- **Operations:** health, liveness and readiness come from Spring Boot Actuator;
-  metrics are exposed in Prometheus format; logs are structured JSON and carry a
-  request id.
-- **Errors:** every error response uses RFC 9457 problem details
-  (`application/problem+json`).
+This has to hold for links created before the fix, too, not only for new ones.
+Links already handed out keep their codes and destinations.
 
-## API
+## 2. Refactor: one place that decides a link's state
 
-All management endpoints are JSON under `/api/v1`. They are the minimum; the
-contract may add fields, headers or error responses, but not change these.
+Whether a link is active, expired or deleted matters to several parts of the
+service. Before changing the expiry rules (item 3), make one component own that
+decision and have everything else ask it. Behaviour must not change: the existing
+tests pass as they are, unedited.
 
-| Operation | Behaviour |
-|---|---|
-| `POST /api/v1/links` | Body `{url, alias?, expiresAt?}`. Returns 201 with `code`, `shortUrl`, `url`, `createdAt`, `expiresAt`. If the same API key already shortened the same normalized URL with no alias and the link is still active, return that link with 200 instead of creating another. Supports an `Idempotency-Key` header, so a client can safely retry. |
-| `GET /{code}` | Public. Redirects with **302 Found** to the long URL. 404 if the code doesn't exist; **410 Gone** if the link expired or was deleted. |
-| `GET /api/v1/links/{code}` | The link's details. |
-| `DELETE /api/v1/links/{code}` | Soft-deletes the link: afterwards `GET /{code}` returns 410. Returns 204. |
-| `GET /api/v1/links/{code}/stats?from=&to=` | Total clicks, clicks per day, top referrers and unique visitors for the period (default: the last 30 days). |
+If the code already has a single owner for the rule, say so in the impact analysis,
+and use this step for whatever preparation item 3 does need.
 
-Use 302 rather than 301: browsers cache a 301 indefinitely, which would hide
-later clicks and make a deleted or expired link keep working for anyone who has
-visited it.
+## 3. Enhancement: links that expire when nobody uses them
 
-## Short codes
+`POST /api/v1/links` accepts an optional `idleExpiryDays` (a whole number, 1 to
+365). Such a link expires once that many days pass without a visit; every visit
+starts the period again. Link details show the setting and when the link will
+expire if it isn't used.
 
-- Codes come from a **unique counter, base62-encoded** (`0-9`, `A-Z`, `a-z`).
-  The counter is a Postgres sequence, so every instance of the service gets a
-  distinct value without a retry loop or a collision check.
-- The sequence starts at 62^3 = 238,328, so counter codes are at least four
-  characters long, and lengthen as the count grows: six characters hold about
-  57 billion links.
-- Custom aliases match `[A-Za-z0-9_-]{3,32}`. Aliases and counter codes share one
-  unique column. If an encoded counter value is already taken by an alias, the
-  service takes the next value.
-- Aliases may not be reserved words that clash with the service's own routes or
-  likely future ones (at least `api`, `actuator`, `health`, `metrics`, `docs`,
-  `swagger-ui`, `v3`, `static`, `admin`, `login`). Comparison ignores case.
-- **Known issue: the counter doesn't scale across regions.** The sequence lives
-  in one database, so it is a single point of failure and a write bottleneck
-  once the service runs in several regions. Don't fix this now, but have the
-  architecture explain it and the options for a global counter: leasing blocks
-  of ids to each instance, a coordination service, or ids built from region bits
-  plus a local counter.
-- **Assumption: links are public.** Counter codes are sequential, so anyone can
-  step through them. Treat links as public, as most shorteners do, and record
-  this assumption. Later fixes, if links need to be private, are a reversible
-  scramble of the counter before encoding, or longer random codes for private
-  links.
+- Without `idleExpiryDays`, links behave exactly as they do today.
+- With `expiresAt` as well, the link expires at whichever comes first: a visit never
+  extends a link past its `expiresAt`.
+- An expired link stays expired. A later visit gets 410 and doesn't revive it.
+- A redirect still never waits for a write.
+- A link that is in use must not expire because click events were dropped or a
+  write was delayed. Say how the design ensures this, and what an instance crash
+  can still lose.
 
-## URL validation
+## 4. Tests and documentation
 
-- Only `http` and `https` URLs, at most 2,048 characters, with a host.
-- Reject URLs with user information (`user:pass@host`), and links to the
-  service's own host (a redirect loop).
-- Normalize before comparing for duplicates: lower-case the scheme and host,
-  drop a default port and the fragment. Keep the path and query as given.
+- Cover the changes, including upgrading a database that already holds data.
+- Run the load tests that the ordinary build leaves out, and report the measured
+  redirect latency against its target, before and after item 3 where possible.
+- Update the README, the operations guide and the API contract to match.
+- The contract contradicts itself about paths with an encoded slash, such as
+  `/a%2Fb`: a value that can't be a code "gets 404, not 400", but an invalid request
+  gets 400. The service answers 400, to block path tricks. Keep that behaviour, and
+  say so in the contract and the README.
 
-## Analytics and privacy
+## Constraints
 
-- A redirect must never wait on analytics. Each redirect puts a click event on a
-  bounded in-memory queue; a background writer inserts clicks into Postgres in
-  batches.
-- If the queue is full, drop the click and count the drop in a metric, rather
-  than slow down or fail the redirect.
-- On shutdown, drain the queue before exiting.
-- Unique visitors are counted from a salted hash of the client IP and user
-  agent. **Never store raw IP addresses.** The salt comes from configuration.
-- Store the referrer's host, not its full URL.
-
-## Security
-
-- API keys authenticate every `/api/v1` endpoint; redirects are public. Keys are
-  stored hashed. Provision keys through configuration or a Flyway seed for local
-  use; a key-management API is out of scope.
-- A link belongs to the key that created it. Other keys get 404 for its details,
-  deletion and statistics, not 403, so they can't probe which codes exist.
-- Rate limits: per API key on the management API, and per client IP on
-  redirects. Exceeding one returns 429 with `Retry-After`. Limits are held in
-  memory, per instance (a stated limitation).
-- No secrets in the repository. Configuration reads them from environment
-  variables; `compose.yaml` may set local-only development values.
-
-## Reliability
-
-- Readiness fails while the database is unreachable; liveness doesn't.
-- The default expiry for links without `expiresAt` is configurable (default
-  none).
-- Set connection-pool size and timeouts explicitly, not left at defaults.
-- Expired and deleted links stay in the database (for statistics and audit);
-  they just stop redirecting.
+- The stack, and every decision in the original architecture that this request
+  doesn't change, stay as they are.
+- API changes are backward compatible: no operation, field or success status is
+  removed or changes meaning, and nothing new is required of clients.
+- Released Flyway migrations are never edited. Schema and data changes are new
+  migrations, safe on a database with existing links and clicks.
+- Prefer the smallest change that solves the problem. Don't tidy unrelated code.
 
 ## Out of scope
 
-Saved for later work on this codebase:
-
-- a global counter for multi-region operation;
-- refreshing a link's expiry when it's used (idle expiry);
-- durable click delivery (for example an outbox) instead of the in-memory queue;
-- a web UI, user accounts and key management;
-- custom domains, QR codes, and malicious-URL detection.
+- Durable click delivery (an outbox) in place of the in-memory queue.
+- A global counter for multi-region operation.
+- Editing links, private links, a UI, or key management.
 
 ## Done when
 
-- `mvn verify` passes, including the Testcontainers integration tests.
-- The OpenAPI document the service generates covers every operation in the
-  agreed contract.
-- Every functional requirement and every threat mitigation is covered by a test
-  that names it.
-- `docker compose up` starts the service, and the documentation's example
-  requests work against it.
+- A regression test reproduces the reported bug on the released version, and passes
+  with the fix.
+- `mvn verify` passes, including tests that upgrade a database with existing data.
+- Each numbered requirement and each risk's mitigation is covered by a named test.
+- The documentation's examples work against `docker compose up`.
