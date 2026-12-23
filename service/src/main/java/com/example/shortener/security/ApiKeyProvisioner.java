@@ -18,12 +18,15 @@ class ApiKeyProvisioner implements SmartInitializingSingleton {
     private static final Logger log = LoggerFactory.getLogger(ApiKeyProvisioner.class);
 
     private final ApiKeys keys;
+    private final OperatorKeys operatorKeys;
     private final ApiKeyRepository repository;
     private final TransactionOperations transaction;
     private final Clock clock;
 
-    ApiKeyProvisioner(ApiKeys keys, ApiKeyRepository repository, TransactionOperations transaction, Clock clock) {
+    ApiKeyProvisioner(ApiKeys keys, OperatorKeys operatorKeys, ApiKeyRepository repository,
+            TransactionOperations transaction, Clock clock) {
         this.keys = keys;
+        this.operatorKeys = operatorKeys;
         this.repository = repository;
         this.transaction = transaction;
         this.clock = clock;
@@ -33,6 +36,7 @@ class ApiKeyProvisioner implements SmartInitializingSingleton {
     public void afterSingletonsInstantiated() {
         if (keys.hashesByName().isEmpty()) {
             log.warn("SHORTENER_API_KEYS is empty, so API keys are unchanged");
+            rejectSharedKeys();
             return;
         }
         transaction.executeWithoutResult(status -> {
@@ -41,7 +45,19 @@ class ApiKeyProvisioner implements SmartInitializingSingleton {
             int revoked = repository.revokeAllExcept(keys.hashesByName().keySet(), now);
             keys.hashesByName().forEach(repository::releaseFromOtherNames);
             keys.hashesByName().forEach((name, hash) -> repository.save(name, hash, now));
+            // Inside the transaction, so that a refused start changes no key.
+            rejectSharedKeys();
             log.info("Provisioned {} API keys and revoked {}", keys.hashesByName().size(), revoked);
+        });
+    }
+
+    /** One credential must not serve both purposes, so a key in the database cannot also be an operator key. */
+    private void rejectSharedKeys() {
+        operatorKeys.hashesByName().forEach((name, hash) -> {
+            if (repository.exists(hash)) {
+                throw new IllegalStateException(
+                        "SHORTENER_OPERATOR_KEYS is invalid: the key named " + name + " is also an API key");
+            }
         });
     }
 }

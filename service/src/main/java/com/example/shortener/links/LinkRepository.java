@@ -20,7 +20,10 @@ class LinkRepository {
                     + LinkState.IDLE_EXPIRES_AT_SQL + " AS idle_expires_at, " + LinkState.SQL + " AS state";
 
     /**
-     * The hash leaves out the fragment, in version 1.0's rows too, so the fragment is read from the URL.
+     * Also finds a link that is only inactive because it is blocked, so that repeating a create does not
+     * get round the block.
+     *
+     * <p>The hash leaves out the fragment, in version 1.0's rows too, so the fragment is read from the URL.
      * Its expression must stay the same as in links_dedupe_fragment_idx, or the index is not used.
      * For the same reason the index's own condition is repeated; LinkState alone decides what is active.
      */
@@ -30,8 +33,8 @@ class LinkRepository {
               AND (CASE WHEN strpos(url, '#') > 0 THEN substr(url, strpos(url, '#')) ELSE '' END)
                   COLLATE "C" = :fragment
               AND NOT custom_alias AND deleted_at IS NULL
-              AND\s""" + LinkState.SQL + """
-             = 'ACTIVE'
+              AND\s""" + LinkState.UNBLOCKED_IS_ACTIVE_SQL + """
+
             ORDER BY id LIMIT 1
             """;
 

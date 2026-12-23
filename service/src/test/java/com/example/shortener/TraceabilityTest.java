@@ -21,10 +21,12 @@ import org.junit.jupiter.api.Test;
 class TraceabilityTest {
 
     private static final int REQUIREMENTS = 56;
-    private static final int MITIGATIONS = 66;
+    private static final int MITIGATIONS = 108;
     private static final int CHANGE_REQUIREMENTS = 50;
     private static final int CHANGE_RISKS = 14;
-    private static final Pattern ID = Pattern.compile("\\b(?:FR|M|CR|R)-\\d+\\b");
+    private static final int BLOCK_REQUIREMENTS = 23;
+    private static final int BLOCK_RISKS = 17;
+    private static final Pattern ID = Pattern.compile("\\b(?:FR|M|CR|R|SR|RK)-\\d+\\b");
 
     @Test
     @DisplayName("CR-46, NFR-31: every requirement, mitigation, change requirement and change risk is named by a test, and no test is switched off")
@@ -48,6 +50,8 @@ class TraceabilityTest {
         // CR-46 is this test.
         IntStream.rangeClosed(1, CHANGE_REQUIREMENTS).filter(id -> id != 46).forEach(id -> expected.add("CR-" + id));
         IntStream.rangeClosed(1, CHANGE_RISKS).forEach(id -> expected.add("R-" + id));
+        IntStream.rangeClosed(1, BLOCK_REQUIREMENTS).forEach(id -> expected.add("SR-" + id));
+        IntStream.rangeClosed(1, BLOCK_RISKS).forEach(id -> expected.add("RK-" + id));
         assertThat(named).containsExactlyInAnyOrderElementsOf(expected);
     }
 }

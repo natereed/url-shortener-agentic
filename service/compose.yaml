@@ -30,6 +30,8 @@ services:
       SHORTENER_DB_PASSWORD: local-development-only
       SHORTENER_VISITOR_HASH_SALT: local-development-only-salt-0123456789
       SHORTENER_API_KEYS: dev:local-development-only-key-0123456789
+      # For blocking and unblocking. Not an API key.
+      SHORTENER_OPERATOR_KEYS: dev-operator:local-development-only-operator-key-0123456789
     # Longer than both 35-second shutdown phases together.
     stop_grace_period: 75s
 

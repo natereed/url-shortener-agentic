@@ -61,17 +61,23 @@ class LinkController {
             unchanged, even if the request has a different `expiresAt` or `idleExpiryDays`, or omits them. Links of \
             other keys, links with an alias, and expired or deleted links never match.
 
+            A blocked link matches in the same way if it would be active without the block. It is returned with 200 \
+            and stays blocked, so repeating a create does not get round a block.
+
             For this comparison only, the scheme and host are lower-cased and a default port is removed. The path, \
             query and fragment are compared unchanged, so URLs that differ only in their fragment get different \
             links. An empty fragment (`#` at the end) differs from no fragment.
 
-            **Safe retries.** Send an `Idempotency-Key` to retry without creating a second link.""",
+            **Safe retries.** Send an `Idempotency-Key` to retry without creating a second link.
+
+            **Blocked API keys.** A create by a blocked key is answered as usual, but the link is blocked from the \
+            start. This response does not show it; the `status` in the link's details does.""",
             requestBody = @io.swagger.v3.oas.annotations.parameters.RequestBody(required = true,
                     description = "The link to create. The body may be at most 16 KB.",
                     content = @Content(mediaType = APPLICATION_JSON_VALUE,
                             schema = @Schema(implementation = CreateLinkRequest.class))))
     @ApiResponse(responseCode = "200",
-            description = "An existing active link for the same normalized URL. Nothing was created.",
+            description = "An existing active or blocked link for the same normalized URL. Nothing was created.",
             content = @Content(mediaType = APPLICATION_JSON_VALUE,
                     schema = @Schema(implementation = LinkResponse.class)))
     @ApiResponse(responseCode = "201",
@@ -94,7 +100,8 @@ class LinkController {
                     description = """
                             A unique value chosen by the client, such as a UUID, that makes a create safe to retry. \
                             Keys are scoped to the API key and remembered for 24 hours by default. Only successful \
-                            creates are remembered.""",
+                            creates are remembered. A retry returns the original response, even if the link has since \
+                            expired or been blocked or deleted.""",
                     schema = @Schema(type = "string", minLength = 1, maxLength = 255, pattern = "^[ -~]{1,255}$"),
                     example = "7f3c1b1e-52a4-4a0e-9c1d-0d3f6b8e2a11")
             @RequestHeader(name = IDEMPOTENCY_KEY, required = false) String idempotencyKey,
@@ -114,7 +121,7 @@ class LinkController {
 
     @GetMapping(path = "/{code}", produces = APPLICATION_JSON_VALUE)
     @Operation(operationId = "getLink", summary = "Get a link's details", description = """
-            Returns the link to its owner. Expired and deleted links remain readable, and `status` shows which state \
+            Returns the link to its owner. Expired, blocked and deleted links remain readable, and `status` shows which state \
             the link is in.
 
             For a link with idle expiry, the response also shows `idleExpiryDays` and `idleExpiresAt`. A visit \

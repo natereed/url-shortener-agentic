@@ -36,6 +36,24 @@ curl -i -X DELETE localhost:8080/api/v1/links/spring-sale -H "X-API-Key: $KEY"
 curl -i localhost:8080/spring-sale                                          # 410
 ```
 
+The next examples block that first link as an operator, with the operator key from `compose.yaml`:
+
+```sh
+OPERATOR_KEY=local-development-only-operator-key-0123456789
+operate() { curl -i "localhost:8080/api/v1/operator/$1" -H "X-Operator-Key: $OPERATOR_KEY" "${@:2}"; }
+action() { operate "$1" -H 'Content-Type: application/json' -d "$2"; }
+
+operate 'links?code=1000'                                                   # its owner's key name, blocks and records
+action links/block '{"code": "1000", "reason": "Phishing page, report 4711"}'
+curl -i localhost:8080/1000                                                 # 410
+action links/unblock '{"code": "1000", "reason": "Report 4711 was a mistake"}'
+curl -i localhost:8080/1000                                                 # 302
+
+action keys/block '{"name": "dev", "reason": "Key leaked"}'                 # everything the key creates
+curl -i localhost:8080/1000                                                 # 410
+action keys/unblock '{"name": "dev", "reason": "Key replaced"}'
+```
+
 Also available: `/v3/api-docs`, `/actuator/health` (with `/liveness` and `/readiness`) and
 `/actuator/prometheus`. Restrict the last one to the internal network when you deploy.
 
@@ -55,6 +73,18 @@ for that many periods of 24 hours. If it also has a fixed expiry, the earlier on
 - The link still works for a grace period after that, 10 minutes by default, because visits are stored
   in the background. A visit in the last few seconds of the grace period may not count.
 - An expired link stays expired.
+
+**Blocked links.** An operator can block a link that you own, or everything your API key has created or
+creates later. The short URL then returns the same 410 as an expired or deleted link, and the link's
+details show the `status` value `blocked`, which is new in 1.2. A client that only knows `active`,
+`expired` and `deleted` must be ready for it.
+
+- You can still read a blocked link's details and statistics, and delete it.
+- Creating a link for the same URL again returns the blocked link with 200.
+- A blocked API key still works, but its new links are blocked from the start. The create response does
+  not show this; the details do.
+- Once the last block is removed, the link redirects again, unless it was deleted, its `expiresAt` has
+  passed or it had already expired when it was blocked. Its idle period starts again in full.
 
 **Codes that cannot exist** get 404. A path that the service rejects as unsafe before it looks at the
 code, such as one with an encoded slash (`/a%2Fb`), gets 400 (`malformed-request`).
@@ -85,6 +115,15 @@ example with `openssl rand -hex 32`; they need at least 32 characters. Changes a
 - A name that is no longer listed is revoked.
 - An empty list changes nothing, so rotate the last key rather than removing it.
 
+`SHORTENER_OPERATOR_KEYS` holds the keys that may block and unblock, in the same `name:key` format and
+with the same rules. Give each operator their own, because its name is stored with every action.
+Changes apply at restart. A key that is no longer listed stops working and, unlike above, an empty list
+withdraws them all: the service then runs as usual, but nobody can block or unblock. The service does
+not start if an operator key is also an API key.
+
+`SHORTENER_OPERATOR_UNBLOCK_TIMEOUT` limits how long unblocking an API key may take, `60s` by default.
+On a laptop, a key with one million idle links took 59 seconds, so raise the limit for keys that large.
+
 Behind a proxy, set `SHORTENER_TRUSTED_PROXIES` to its addresses or CIDR ranges. Otherwise all
 visitors share the proxy's rate limit.
 
@@ -95,6 +134,26 @@ that links in use should survive. Raising it can bring back links that expired w
 `src/main/resources/application.yaml` lists the other
 settings and their defaults.
 
+## Blocking links and API keys
+
+Operators use `/api/v1/operator` with their key in `X-Operator-Key`. Restrict that path to the internal
+network at the proxy, because it has no rate limit.
+
+- **A 200 confirms the action:** it is recorded, and in force on every instance that runs 1.2. After a
+  503, look the target up or repeat the action. Repeating it is harmless.
+- **A block covers a link or an API key, not a site.** After a link block, the same key can shorten the
+  URL again with an alias, and any other key can shorten it too. Look at the owning key's name, and
+  block the key if it is the problem. Revoking a key does not stop its links.
+- **Every action needs a reason** of 1 to 500 characters. Reasons are kept forever, so leave out
+  personal data. The log lines `link.block`, `link.unblock`, `key.block` and `key.unblock` leave them out.
+- **Unblocking a key** restarts the idle period of its links, so it can take a while for a key with very
+  many. If it exceeds the limit, the answer is 503 and everything stays blocked. Do not restart
+  instances meanwhile, because a starting instance waits for the same key and can fail.
+- **Version 1.1 ignores blocks.** Do not rely on a block until every instance runs 1.2. After a rollback
+  to 1.1, blocked links redirect again unless they are stopped first.
+- **Upgrading from 1.1:** migration V7 blocks nothing. Like V6, it gives up after 2 seconds if long
+  queries keep the `links` or `api_keys` table busy, and the service can then be started again.
+
 ## Visits to links with idle expiry
 
 A redirect notes the visit in memory and never waits for the database. A separate thread stores the
@@ -103,7 +162,7 @@ latest visit of each link every second, and keeps trying for as long as that fai
 - **Outages:** a link in use can expire early only if visits cannot be stored for about as long as the
   grace period. Alert when `shortener_visits_oldest_age_seconds` approaches it. The other metrics are
   `shortener_visits_waiting`, `shortener_visits_stored_total` and `shortener_visits_rejected_total`
-  (visits that came too late to count).
+  (visits that came too late to count, or whose link was blocked meanwhile).
 - **Crash:** loses the visits that were not stored yet, normally about a second's worth.
 - **Shutdown:** visits are stored at the same time as the queued clicks, within the same limit.
 - **Upgrading from 1.0:** migration V6 gives up after 2 seconds if long queries keep the `links` table

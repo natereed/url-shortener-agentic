@@ -49,7 +49,11 @@ record LinkResponse(
                         `expiresAt` if that is earlier. Present only if the link has idle expiry.
 
                         The grace period is not included, so this time can be slightly in the past while the link is \
-                        still active.""")
+                        still active.
+
+                        While a link is blocked, this is the deadline from before the block, and it can pass without \
+                        the link expiring. If the link had not expired when it was blocked, removing the block starts \
+                        a new idle period, which counts from that moment as if it were a visit.""")
         Instant idleExpiresAt) {
 
     static LinkResponse of(Link link, String publicBaseUrl) {

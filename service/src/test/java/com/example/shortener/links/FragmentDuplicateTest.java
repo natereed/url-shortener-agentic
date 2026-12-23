@@ -74,7 +74,9 @@ class FragmentDuplicateTest extends IntegrationTest {
                 .query(String.class).list();
 
         assertThat(plan).anyMatch(line -> line.contains("links_dedupe_fragment_idx"));
-        assertThat(plan).filteredOn(line -> line.contains("Index Cond")).singleElement().asString().contains("strpos");
+        // The other index conditions belong to the lookup of the owning key's block.
+        assertThat(plan).filteredOn(line -> line.contains("Index Cond") && line.contains("api_key_id = "))
+                .singleElement().asString().contains("strpos");
         assertThat(json(create(ALICE, body(page + "#/route/9999"))).get("code").stringValue())
                 .isEqualTo("fragment-index-9999");
     }

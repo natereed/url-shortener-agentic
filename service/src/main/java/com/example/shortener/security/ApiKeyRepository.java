@@ -28,6 +28,14 @@ class ApiKeyRepository {
                 .optional();
     }
 
+    /** Whether a key is stored under any name, revoked ones included. */
+    boolean exists(byte[] keyHash) {
+        return jdbc.sql("SELECT EXISTS (SELECT 1 FROM api_keys WHERE key_hash = :hash)")
+                .param("hash", keyHash)
+                .query(Boolean.class)
+                .single();
+    }
+
     /** Lets one instance at a time provision keys, until the transaction ends. */
     void lockProvisioning() {
         jdbc.sql("SELECT pg_advisory_xact_lock(:id)").param("id", PROVISIONING_LOCK).query(rs -> { });

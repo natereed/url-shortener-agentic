@@ -15,6 +15,7 @@ public record ShortenerProperties(
         String publicBaseUrl,
         String visitorHashSalt,
         String apiKeys,
+        Operator operator,
         Duration defaultLinkExpiry,
         Duration idempotencyRetention,
         DataSize requestBodyLimit,
@@ -34,6 +35,7 @@ public record ShortenerProperties(
         require(visitorHashSalt.length() >= MIN_SALT_LENGTH,
                 "SHORTENER_VISITOR_HASH_SALT must have at least " + MIN_SALT_LENGTH + " characters");
         apiKeys = apiKeys == null ? "" : apiKeys;
+        operator = operator == null ? new Operator(null, null) : operator;
         require(defaultLinkExpiry == null || defaultLinkExpiry.isPositive(), "default-link-expiry must be positive");
         positive(idempotencyRetention, "idempotency-retention");
         require(requestBodyLimit != null && requestBodyLimit.toBytes() > 0, "request-body-limit must be positive");
@@ -42,6 +44,22 @@ public record ShortenerProperties(
         idleExpiry = idleExpiry == null ? new IdleExpiry(null) : idleExpiry;
         require(create != null && clicks != null && stats != null && rateLimit != null && database != null,
                 "shortener configuration is incomplete");
+    }
+
+    /**
+     * @param keys the operators' name:key entries; empty means that nobody can block or unblock
+     * @param unblockTimeout how long unblocking an API key may take, idle links included
+     */
+    public record Operator(String keys, Duration unblockTimeout) {
+        public Operator {
+            keys = keys == null ? "" : keys;
+            wholeSeconds(unblockTimeout, "operator.unblock-timeout (SHORTENER_OPERATOR_UNBLOCK_TIMEOUT)");
+        }
+
+        @Override
+        public String toString() {
+            return "Operator[redacted]";
+        }
     }
 
     /** @param gracePeriod how long a link still works after its idle deadline, while visits are being stored */

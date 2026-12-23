@@ -28,10 +28,21 @@ public final class TestProperties {
         return with("", List.of(), SALT, clicks, with("", List.of()).stats());
     }
 
+    public static ShortenerProperties withOperators(String operatorKeys) {
+        ShortenerProperties defaults = with("", List.of());
+        return with("", operatorKeys, List.of(), SALT, defaults.clicks(), defaults.stats());
+    }
+
     private static ShortenerProperties with(String apiKeys, List<String> trustedProxies, String salt,
             ShortenerProperties.Clicks clicks, ShortenerProperties.Stats stats) {
+        return with(apiKeys, "", trustedProxies, salt, clicks, stats);
+    }
+
+    private static ShortenerProperties with(String apiKeys, String operatorKeys, List<String> trustedProxies, String salt,
+            ShortenerProperties.Clicks clicks, ShortenerProperties.Stats stats) {
         Duration second = Duration.ofSeconds(1);
-        return new ShortenerProperties("https://sho.rt/", salt, apiKeys, null,
+        return new ShortenerProperties("https://sho.rt/", salt, apiKeys,
+                new ShortenerProperties.Operator(operatorKeys, Duration.ofSeconds(1)), null,
                 Duration.ofHours(24), DataSize.ofKilobytes(16), trustedProxies,
                 new ShortenerProperties.IdleExpiry(Duration.ofMinutes(10)),
                 new ShortenerProperties.Create(second, 1), clicks, stats,
