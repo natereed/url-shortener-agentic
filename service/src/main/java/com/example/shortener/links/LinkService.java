@@ -171,16 +171,16 @@ public class LinkService {
         return link.get();
     }
 
-    /** Finds a link of any owner that a visitor asked for. */
-    public Optional<Link> findForRedirect(String code) {
-        return AliasPolicy.isCode(code) ? links.findByCode(code) : Optional.empty();
+    /** Finds a link of any owner that a visitor asked for, with its state at the given time. */
+    public Optional<Link> findForRedirect(String code, Instant now) {
+        return AliasPolicy.isCode(code) ? links.findByCode(code, now) : Optional.empty();
     }
 
     /** Finds an owner's link in any state. Another owner's link is reported as not found. */
     public Link get(Owner owner, String code) {
         return Optional.of(code)
                 .filter(AliasPolicy::isCode)
-                .flatMap(c -> links.findOwned(owner.id(), c))
+                .flatMap(c -> links.findOwned(owner.id(), c, now()))
                 .orElseThrow(() -> new LinkException(Reason.NOT_FOUND));
     }
 

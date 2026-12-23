@@ -4,7 +4,6 @@ import com.example.shortener.links.Link;
 import com.fasterxml.jackson.annotation.JsonUnwrapped;
 import io.swagger.v3.oas.annotations.media.Schema;
 import io.swagger.v3.oas.annotations.media.Schema.RequiredMode;
-import java.time.Instant;
 import java.util.Locale;
 
 @Schema(name = "LinkDetails", description = "A link with its current status.")
@@ -20,8 +19,8 @@ record LinkDetailsResponse(
                         - `deleted`: its owner deleted it. This takes precedence over `expired`.""")
         String status) {
 
-    static LinkDetailsResponse of(Link link, String publicBaseUrl, Instant now) {
+    static LinkDetailsResponse of(Link link, String publicBaseUrl) {
         return new LinkDetailsResponse(LinkResponse.of(link, publicBaseUrl),
-                link.status(now).name().toLowerCase(Locale.ROOT));
+                link.state().name().toLowerCase(Locale.ROOT));
     }
 }

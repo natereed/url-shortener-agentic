@@ -13,11 +13,13 @@ import org.springframework.stereotype.Repository;
 @Repository
 class LinkRepository {
 
-    private static final String COLUMNS = "id, code, url, created_at, expires_at, deleted_at";
+    private static final String COLUMNS =
+            "id, code, url, created_at, expires_at, " + LinkState.SQL + " AS state";
 
     /**
      * The hash leaves out the fragment, in version 1.0's rows too, so the fragment is read from the URL.
      * Its expression must stay the same as in links_dedupe_fragment_idx, or the index is not used.
+     * For the same reason the index's own condition is repeated; LinkState alone decides what is active.
      */
     static final String FIND_ACTIVE_DUPLICATE = "SELECT " + COLUMNS + """
              FROM links
@@ -25,7 +27,8 @@ class LinkRepository {
               AND (CASE WHEN strpos(url, '#') > 0 THEN substr(url, strpos(url, '#')) ELSE '' END)
                   COLLATE "C" = :fragment
               AND NOT custom_alias AND deleted_at IS NULL
-              AND (expires_at IS NULL OR expires_at > :now)
+              AND\s""" + LinkState.SQL + """
+             = 'ACTIVE'
             ORDER BY id LIMIT 1
             """;
 
@@ -35,17 +38,19 @@ class LinkRepository {
         this.jdbc = jdbc;
     }
 
-    Optional<Link> findByCode(String code) {
+    Optional<Link> findByCode(String code, Instant now) {
         return jdbc.sql("SELECT " + COLUMNS + " FROM links WHERE code = :code")
                 .param("code", code)
+                .param("now", LinkState.at(now))
                 .query(LinkRepository::map)
                 .optional();
     }
 
-    Optional<Link> findOwned(long ownerId, String code) {
+    Optional<Link> findOwned(long ownerId, String code, Instant now) {
         return jdbc.sql("SELECT " + COLUMNS + " FROM links WHERE code = :code AND api_key_id = :owner")
                 .param("code", code)
                 .param("owner", ownerId)
+                .param("now", LinkState.at(now))
                 .query(LinkRepository::map)
                 .optional();
     }
@@ -55,18 +60,18 @@ class LinkRepository {
                 .param("owner", ownerId)
                 .param("hash", normalizedUrlHash)
                 .param("fragment", fragment)
-                .param("now", utc(now))
+                .param("now", LinkState.at(now))
                 .query(LinkRepository::map)
                 .optional();
     }
 
     /** Inserts a link, or returns empty if its code is already taken. */
     Optional<Link> insert(long ownerId, String code, boolean customAlias, String url,
-            byte[] normalizedUrlHash, Instant createdAt, Instant expiresAt) {
+            byte[] normalizedUrlHash, Instant now, Instant expiresAt) {
         return jdbc.sql("""
                         INSERT INTO links
                             (code, api_key_id, url, normalized_url_hash, custom_alias, created_at, expires_at)
-                        VALUES (:code, :owner, :url, :hash, :alias, :created, CAST(:expires AS timestamptz))
+                        VALUES (:code, :owner, :url, :hash, :alias, :now, CAST(:expires AS timestamptz))
                         ON CONFLICT (code) DO NOTHING
                         RETURNING\s""" + COLUMNS)
                 .param("code", code)
@@ -74,7 +79,7 @@ class LinkRepository {
                 .param("url", url)
                 .param("hash", normalizedUrlHash)
                 .param("alias", customAlias)
-                .param("created", utc(createdAt))
+                .param("now", LinkState.at(now))
                 .param("expires", utc(expiresAt))
                 .query(LinkRepository::map)
                 .optional();
@@ -108,7 +113,8 @@ class LinkRepository {
 
     private static Link map(ResultSet rs, int row) throws SQLException {
         return new Link(rs.getLong("id"), rs.getString("code"), rs.getString("url"),
-                instant(rs, "created_at"), instant(rs, "expires_at"), instant(rs, "deleted_at"));
+                instant(rs, "created_at"), instant(rs, "expires_at"),
+                LinkState.valueOf(rs.getString("state")));
     }
 
     private static Instant instant(ResultSet rs, String column) throws SQLException {
