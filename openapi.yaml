@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: URL Shortener API
-  version: 1.0.0
+  version: 1.1.0
   summary: Create short links, redirect visitors and report click analytics.
   description: |
     Management operations live under `/api/v1` and require an API key in the
@@ -12,6 +12,17 @@ info:
 
     **Links are public.** Codes are sequential and can be enumerated, so a short
     link must not be relied on to keep its destination secret.
+
+    **Idle expiry.** A link created with `idleExpiryDays` expires when it has
+    not been visited for that many periods of 24 hours. A visit is a
+    `GET /{code}` request that is answered with 302. Each visit restarts the
+    period, but never extends the link past its `expiresAt`. Once expired, a
+    link is not revived by later visits.
+
+    The link keeps working for a short grace period after its idle deadline, 10
+    minutes by default, so that visits still being stored are not missed. A
+    visit in the last moments of the grace period may not count. The grace
+    period does not apply to `expiresAt`.
 
     **Times.** Response timestamps are ISO 8601 in UTC. Days in statistics are
     UTC days.
@@ -52,13 +63,14 @@ paths:
         **Duplicates.** If the request has no `alias` and the same API key
         already has an active link without an alias for the same normalized URL,
         that link is returned with 200 and nothing is created. Its expiry is
-        unchanged, even if the request has a different `expiresAt`. Links of
-        other keys, links with an alias, and expired or deleted links never
-        match.
+        unchanged, even if the request has a different `expiresAt` or
+        `idleExpiryDays`, or omits them. Links of other keys, links with an
+        alias, and expired or deleted links never match.
 
-        For this comparison only, the scheme and host are lower-cased, a default
-        port is removed and the fragment is removed. The path and query are
-        compared unchanged.
+        For this comparison only, the scheme and host are lower-cased and a
+        default port is removed. The path, query and fragment are compared
+        unchanged, so URLs that differ only in their fragment get different
+        links. An empty fragment (`#` at the end) differs from no fragment.
 
         **Safe retries.** Send an `Idempotency-Key` to retry without creating a
         second link. See that header's description.
@@ -84,6 +96,11 @@ paths:
                   url: https://example.com/spring-sale
                   alias: spring-sale
                   expiresAt: '2030-04-01T00:00:00Z'
+              idleExpiry:
+                summary: Expires after 30 days without a visit
+                value:
+                  url: https://example.com/guide#install
+                  idleExpiryDays: 30
       responses:
         '200':
           description: |
@@ -116,6 +133,8 @@ paths:
                   $ref: '#/components/examples/GeneratedLink'
                 customAlias:
                   $ref: '#/components/examples/AliasLink'
+                idleExpiry:
+                  $ref: '#/components/examples/IdleLink'
         '400':
           description: |
             The body is not readable JSON (`malformed-request`), or a field or
@@ -261,6 +280,10 @@ paths:
       description: |
         Returns the link to its owner. Expired and deleted links remain
         readable, and `status` shows which state the link is in.
+
+        For a link with idle expiry, the response also shows `idleExpiryDays`
+        and `idleExpiresAt`. A visit normally appears in `idleExpiresAt` within
+        5 seconds. Reading the details does not count as a visit.
       security:
         - ApiKeyAuth: []
       responses:
@@ -292,6 +315,19 @@ paths:
                     createdAt: '2030-01-15T09:30:00.123456Z'
                     expiresAt: '2030-04-01T00:00:00Z'
                     status: expired
+                idleLink:
+                  summary: Active link with idle expiry, last visited on 1 February
+                  value:
+                    code: '1001'
+                    shortUrl: http://localhost:8080/1001
+                    url: https://example.com/guide#install
+                    createdAt: '2030-01-15T09:30:00.123456Z'
+                    expiresAt: null
+                    idleExpiryDays: 30
+                    idleExpiresAt: '2030-03-03T12:00:00Z'
+                    status: active
+        '400':
+          $ref: '#/components/responses/MalformedPath'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '404':
@@ -323,6 +359,8 @@ paths:
           headers:
             X-Request-Id:
               $ref: '#/components/headers/X-Request-Id'
+        '400':
+          $ref: '#/components/responses/MalformedPath'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '404':
@@ -413,15 +451,23 @@ paths:
                     directClicks: 6
         '400':
           description: |
-            A date is malformed, `from` is later than `to`, or the period is
-            longer than 366 days.
+            One of two problems, told apart by `type`:
+
+            - `validation-error`: a date is malformed, `from` is later than
+              `to`, or the period is longer than 366 days.
+            - `malformed-request`: the path is rejected before the code is
+              looked at, for example because it contains an encoded slash
+              (`%2F`). See the `code` parameter. This happens before the API key
+              is checked.
           headers:
             X-Request-Id:
               $ref: '#/components/headers/X-Request-Id'
           content:
             application/problem+json:
               schema:
-                $ref: '#/components/schemas/ValidationProblem'
+                oneOf:
+                  - $ref: '#/components/schemas/ValidationProblem'
+                  - $ref: '#/components/schemas/MalformedRequestProblem'
               examples:
                 invalidPeriod:
                   value:
@@ -433,6 +479,14 @@ paths:
                     errors:
                       - field: from
                         message: must not be later than to
+                malformedPath:
+                  summary: Encoded slash in the path
+                  value:
+                    type: urn:shortener:problem:malformed-request
+                    title: Malformed request
+                    status: 400
+                    detail: The request could not be read.
+                    instance: /api/v1/links/a%2Fb/stats
         '401':
           $ref: '#/components/responses/Unauthorized'
         '404':
@@ -462,7 +516,11 @@ paths:
         responses record none. Requests are rate-limited per client IP, and those
         ending in 404 or 410 count towards the limit.
 
-        `HEAD` returns the same status and headers but records no click.
+        If the link has idle expiry, each 302 also restarts its idle period, even
+        if the click is not recorded. Other responses do not.
+
+        `HEAD` returns the same status and headers but records no click and does
+        not restart the idle period.
       security: []
       responses:
         '302':
@@ -483,10 +541,12 @@ paths:
                 const: no-store
             X-Request-Id:
               $ref: '#/components/headers/X-Request-Id'
+        '400':
+          $ref: '#/components/responses/MalformedPath'
         '404':
           description: |
             No link has this code. This includes values that do not have the
-            shape of a code.
+            shape of a code, unless the path itself is rejected with 400.
           headers:
             X-Request-Id:
               $ref: '#/components/headers/X-Request-Id'
@@ -503,7 +563,9 @@ paths:
                     detail: No link was found for this code.
                     instance: /unknown-code
         '410':
-          description: The link has expired or was deleted.
+          description: |
+            The link has expired, at its `expiresAt` or through lack of use, or
+            was deleted.
           headers:
             X-Request-Id:
               $ref: '#/components/headers/X-Request-Id'
@@ -543,7 +605,12 @@ components:
       required: true
       description: |
         The link's code, which is case-sensitive. A value that does not match the
-        pattern cannot be a code and gets 404, not 400.
+        pattern cannot be a code and gets 404.
+
+        The exception is a path that the service rejects as unsafe or malformed
+        before it looks at the code. It gets 400 (`malformed-request`). This
+        includes any path with an encoded slash (`%2F`), backslash (`%5C`), full
+        stop (`%2E`) or null character (`%00`).
       schema:
         $ref: '#/components/schemas/Code'
       example: '1000'
@@ -679,9 +746,25 @@ components:
           description: |
             When the link expires. It must be in the future and include a UTC
             offset (`Z` or, for example, `+02:00`). Absent or `null` means the
-            configured default expiry, or no expiry if there is no default.
+            configured default expiry, or no fixed expiry if there is no default.
           examples:
             - '2030-04-01T00:00:00Z'
+        idleExpiryDays:
+          type:
+            - integer
+            - 'null'
+          minimum: 1
+          maximum: 365
+          description: |
+            Makes the link expire when it has not been visited for this many
+            periods of 24 hours. The first period starts when the link is
+            created, and each visit starts a new one. Absent or `null` means that
+            the link never expires through lack of use.
+
+            If the link also has a fixed expiry, from `expiresAt` or the
+            configured default, it expires at whichever comes first.
+          examples:
+            - 30
 
     Link:
       type: object
@@ -719,9 +802,34 @@ components:
             - string
             - 'null'
           format: date-time
-          description: When the link expires, in UTC, or `null` if it never expires.
+          description: |
+            The link's fixed expiry, in UTC, or `null` if it has none. Visits
+            never change it. A link with idle expiry can expire earlier; see
+            `idleExpiresAt`.
           examples:
             - '2030-04-01T00:00:00Z'
+        idleExpiryDays:
+          type: integer
+          minimum: 1
+          maximum: 365
+          description: |
+            The number of 24-hour periods without a visit after which the link
+            expires. Present only if the link has idle expiry.
+          examples:
+            - 30
+        idleExpiresAt:
+          type: string
+          format: date-time
+          description: |
+            When the link will expire if it is not visited again, in UTC. This is
+            the latest visit, or the creation time if there is none, plus
+            `idleExpiryDays` periods of 24 hours, or `expiresAt` if that is
+            earlier. Present only if the link has idle expiry.
+
+            The grace period is not included, so this time can be slightly in the
+            past while the link is still active.
+          examples:
+            - '2030-02-14T09:30:00.123456Z'
 
     LinkDetails:
       description: A link with its current status.
@@ -739,8 +847,11 @@ components:
       description: |
         The link's state when the response was produced:
 
-        - `active`: it redirects.
-        - `expired`: its `expiresAt` has been reached.
+        - `active`: it redirects. This includes the grace period after
+          `idleExpiresAt`.
+        - `expired`: its `expiresAt` has been reached, or it has idle expiry and
+          was not visited before its idle deadline and the grace period had
+          passed.
         - `deleted`: its owner deleted it. This takes precedence over `expired`.
       enum:
         - active
@@ -952,8 +1063,39 @@ components:
         url: https://example.com/spring-sale
         createdAt: '2030-01-15T09:30:00.123456Z'
         expiresAt: '2030-04-01T00:00:00Z'
+    IdleLink:
+      summary: Link that expires after 30 days without a visit
+      value:
+        code: '1001'
+        shortUrl: http://localhost:8080/1001
+        url: https://example.com/guide#install
+        createdAt: '2030-01-15T09:30:00.123456Z'
+        expiresAt: null
+        idleExpiryDays: 30
+        idleExpiresAt: '2030-02-14T09:30:00.123456Z'
 
   responses:
+    MalformedPath:
+      description: |
+        The path is rejected before the code is looked at, for example because it
+        contains an encoded slash (`%2F`). See the `code` parameter. On
+        management operations, this happens before the API key is checked.
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/X-Request-Id'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/MalformedRequestProblem'
+          examples:
+            malformedPath:
+              summary: Encoded slash in the path
+              value:
+                type: urn:shortener:problem:malformed-request
+                title: Malformed request
+                status: 400
+                detail: The request could not be read.
+                instance: /a%2Fb
     Unauthorized:
       description: |
         The `X-API-Key` header is missing or its key is invalid or revoked. The
