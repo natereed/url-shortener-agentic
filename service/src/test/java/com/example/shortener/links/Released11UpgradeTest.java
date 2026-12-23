@@ -244,6 +244,47 @@ class Released11UpgradeTest extends OperatorTest {
     }
 
     @Test
+    @DisplayName("SR-6, SR-7, RK-16: a key block outlasts 1.1's visits, deletes and duplicate checks, in either order with an unblock")
+    void requestsOf11AroundKeyBlock() {
+        Key key = newKey();
+        String visitedUrl = uniqueUrl();
+        String visited = newIdleLink(key.secret(), visitedUrl);
+        String untouched = newIdleLink(key.secret(), uniqueUrl());
+        String deletedBefore = newIdleLink(key.secret(), uniqueUrl());
+        String deletedDuring = newIdleLink(key.secret(), uniqueUrl());
+        jdbc.sql(DELETE).param("code", deletedBefore).param("now", LinkRepository.utc(NOW)).update();
+        blockKey(key);
+        jdbc.sql(DELETE).param("code", deletedDuring).param("now", LinkRepository.utc(NOW)).update();
+        clock.set(NOW.plus(Duration.ofDays(29)));
+        assertThat(stateOn11(visited)).as("1.1 still redirects").contains("ACTIVE");
+        assertThat(storeVisitOn11(visited, clock.instant())).isEqualTo(1);
+        clock.set(NOW.plus(Duration.ofDays(31)));
+        assertThat(duplicateOn11(key, visitedUrl)).contains(visited);
+        assertThat(stateOn11(untouched)).contains("EXPIRED");
+        for (String code : List.of(visited, untouched, deletedBefore, deletedDuring)) {
+            assertThat(follow(code)).isEqualTo(410);
+        }
+
+        unblockKey(key);
+        for (String code : List.of(visited, untouched)) {
+            assertThat(stateOn11(code)).contains("ACTIVE");
+            assertThat(follow(code)).isEqualTo(302);
+        }
+        for (String code : List.of(deletedBefore, deletedDuring)) {
+            assertThat(stateOn11(code)).contains("DELETED");
+            assertThat(follow(code)).isEqualTo(410);
+        }
+        // A visit on 1.1 after the unblock counts on 1.2, and a new block still covers the link.
+        Instant later = clock.instant().plus(Duration.ofDays(1));
+        clock.set(later);
+        assertThat(storeVisitOn11(untouched, later)).isEqualTo(1);
+        assertThat(details(key.secret(), untouched).get("idleExpiresAt").stringValue())
+                .isEqualTo(later.plus(Duration.ofDays(30)).toString());
+        blockKey(key);
+        assertThat(follow(untouched)).isEqualTo(410);
+    }
+
+    @Test
     @DisplayName("SR-22, RK-16: the rollback statement stops blocked links on 1.1, and upgrading again restores their expiry")
     void rollbackStatements() {
         Key key = newKey();

@@ -58,7 +58,7 @@ class BlockLoadTest extends IntegrationTest {
                       FROM generate_series(1, %d) n JOIN api_keys k ON k.name = 'many-0'""".formatted(IDLE_LINKS));
             statement.execute("VACUUM ANALYZE links, api_keys");
         }
-        redirects(2);
+        report("over many keys, first 2 s", redirects(2));
         assertTargets("over many keys", redirects(10));
 
         String body = "{\"name\": \"many-0\", \"reason\": \"load test\"}";
@@ -72,7 +72,11 @@ class BlockLoadTest extends IntegrationTest {
             assertThat(operate("unblock", body).statusCode()).isEqualTo(200);
             return millisSince(unblockStart);
         });
-        assertTargets("during the unblock", redirects(10));
+        // Until it ends, because its later part could disturb redirects more than its beginning.
+        int part = 1;
+        do {
+            assertTargets("during the unblock, part " + part++, redirects(10));
+        } while (!unblock.isDone());
         long millis = unblock.get(320, TimeUnit.SECONDS);
         System.out.printf("Unblock of a key with %d idle links: %d ms%n", IDLE_LINKS, millis);
         // Its own connection, because the service's query timeout can be too short for this.
@@ -123,11 +127,17 @@ class BlockLoadTest extends IntegrationTest {
         return millis;
     }
 
+    private static double percentile(List<Double> millis, int percent) {
+        return millis.get(millis.size() * percent / 100);
+    }
+
+    private static void report(String when, List<Double> millis) {
+        System.out.printf("Redirects %s: p95 %.1f ms, p99 %.1f ms%n", when, percentile(millis, 95), percentile(millis, 99));
+    }
+
     private static void assertTargets(String when, List<Double> millis) {
-        double p95 = millis.get(millis.size() * 95 / 100);
-        double p99 = millis.get(millis.size() * 99 / 100);
-        System.out.printf("Redirects %s: p95 %.1f ms, p99 %.1f ms%n", when, p95, p99);
-        assertThat(p95).isLessThanOrEqualTo(50);
-        assertThat(p99).isLessThanOrEqualTo(100);
+        report(when, millis);
+        assertThat(percentile(millis, 95)).isLessThanOrEqualTo(50);
+        assertThat(percentile(millis, 99)).isLessThanOrEqualTo(100);
     }
 }
