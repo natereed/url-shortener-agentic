@@ -1,0 +1,88 @@
+{
+  "ready": true,
+  "summary": "Version 1.2.0 is ready to release. The success measure is met and no functional defect was found. The load targets were not met in every run: five of the six 1.2 rounds missed at least one. The service owner accepted those misses for this release. The targets remain unproven on production-like hardware, so the load tests must be repeated there before a public deployment. This decision comes from reading the reports, code, tests and documents. No build or test was run at this stage.",
+  "success_measure": {
+    "measure": "Once a block is confirmed to the operator, no instance redirects the blocked link. An operator can block a link without touching the database, and unblocking restores it. (decision.md, Success)",
+    "met": true,
+    "evidence": "verification-report.md, Success measure: with two 1.2 instances on one database and only an operator key, a link blocked through one instance and a key blocked through the other gave 410 on both for GET and HEAD straight away. So did a link created during the key block. The blocks held after one instance restarted. Unblocking restored the original redirects. TwoInstanceBlockTest checks the same under continuous requests. In the code, LinkState reads both blocked_at columns in the redirect query, with no cache, and BlockService answers only after its transaction commits. The measure holds once every instance runs 1.2, because 1.1 ignores blocks (SR-22)."
+  },
+  "checklist": [
+    {
+      "item": "What was built is what was decided (O-1), and nothing that wasn't chosen was added",
+      "status": "pass",
+      "evidence": "OperatorController has six operations: block, unblock and look up, for links and for API keys. They accept only X-Operator-Key, through a separate filter chain that comes before the API-key chain (SecurityConfig). block_records stores the operator's name, time, reason and action. Visitors get the existing 410, and owners see `blocked` (Q-5). The look-ups come from SR-17, and the two new settings support operator keys and the unblock time limit. No mapped route adds destination checks (O-2), unguessable links (O-3), a visitor preview (O-4), site-wide blocking (Q-4) or private links (Q-7). A search of the main sources found no HTTP client code, which fits Q-6."
+    },
+    {
+      "item": "Build and tests",
+      "status": "pass",
+      "evidence": "verification-report.md: the final `mvn -q -B verify` ran 539 tests with 0 failures, 0 errors and 0 skipped. An earlier run had 1 failure, caused by a risk id in a new test's comment, and rewording it was the only change before the final run. All eight seeded defects were caught. Docker Compose built and started, and the README examples gave the expected results. pom.xml, Dockerfile, OpenApiConfig and the contract's test copy all say 1.2.0. Load tests are not part of `verify` and are listed separately below."
+    },
+    {
+      "item": "Backward compatibility",
+      "status": "pass",
+      "evidence": "The five existing operations keep their paths. The only new value that existing clients can receive is `status: blocked`, which the changelog and the upgrade steps announce. Paths under /api/v1/operator now give 401 instead of 404 with an API key, which the changelog also states. All 38 checks of the packaged 1.1 and 1.2 jars on one database passed. That was a script outside the build, so `mvn verify` does not repeat it. Released11UpgradeTest runs 1.1's statements automatically."
+    },
+    {
+      "item": "Migrations and upgrade",
+      "status": "pass",
+      "evidence": "V7 adds two nullable columns without defaults and the table block_records. It rewrites no rows and gives up after waiting 2 seconds for a lock. Released11UpgradeTest starts 1.2 on a database filled by 1.1.0 and finds links, clicks and keys unchanged and nothing blocked. It also shows that Flyway with only V1 to V6 accepts the upgraded database. OperatorStartupTest.migrationDoesNotQueue covers the lock timeout and the next start. The upgrade of a large 1.0 database succeeded in the three load runs of the verification stage, in 3.6 to 5.2 s."
+    },
+    {
+      "item": "Rollback to 1.1",
+      "status": "pass",
+      "evidence": "Released11UpgradeTest.rollbackStatements tests the statements that stop blocked links on 1.1 and later restore their expiry. The statements in operations.md match the tested ones. The side-by-side check with the real 1.1 jar also stopped blocked links after a rollback and restored them after upgrading again."
+    },
+    {
+      "item": "Requirement, risk and mitigation traceability",
+      "status": "pass",
+      "evidence": "verification-report.md maps SR-1 to SR-23, RK-1 to RK-17 and M-67 to M-108 to tests. M-1 to M-66 are in test-report.md. TraceabilityTest fails the build if one of these ids is not named by a test, or if a test is disabled. It proves that ids are named, not how well they are tested. Partial coverage is disclosed: RK-14 and part of RK-9 are tested only with -Pload, and M-79 is shown indirectly. The verification stage could not check the operations guide for SR-20 to SR-22; it was read for this review and has the required content."
+    },
+    {
+      "item": "Every load-test run is accounted for, and each missed target is accepted by the service owner",
+      "status": "pass",
+      "evidence": "This passes because of the owner's acceptance, not because the targets were met. Verification run 1: 503s for other keys' links during the unblock of a key with one million idle links. Run 2: the same, and statistics p95 1,077 ms against 1,000 ms. Run 3: statistics p95 1,075 ms. Follow-up round 1: all targets met. Round 2: redirects over 5,000 keys at 111.4 / 200.1 ms (p95 / p99) against 50 / 100, and the large unblock was not reached. Round 3: redirects of idle links at p99 437.9 ms against 100. In a separate control with nothing being unblocked, 905 of 5,000 redirects got 503 on 1.2, once and without an explanation. Version 1.1 also missed targets: statistics once (1,125 ms) and the first two seconds after a start once. In 14 alternating runs of both versions on one database, all targets were met and no slowdown in 1.2 was seen. The owner accepted the misses because of the test environment's hardware limits, left the targets unchanged and requires a repeat on production-like hardware before a public deployment (verification-report.md, Service owner's decision on the load tests)."
+    },
+    {
+      "item": "Threat model",
+      "status": "pass",
+      "evidence": "threat-model.md covers 1.2 with TH-27 to TH-32 and M-74 to M-108, and each of these mitigations has a named test. M-29 was narrowed because operator operations use their own credential, and M-74 and M-75 cover those. The owner accepted the residual risks R-1 to R-20 for this release, including the ways round a link block in R-16 that the threat model had left for the owner to decide."
+    },
+    {
+      "item": "Documentation",
+      "status": "pass",
+      "evidence": "operations.md has the runbook for a reported link and for undoing a block, the one-hour target, the limits of a block, the upgrade and rollback steps, repeating blocks after a restore, and the warning about large unblocks. README.md documents `blocked`, operator keys and the operator API. CHANGELOG.md lists the client impact, the deliberate limits and the statements in requirements.md and architecture.md that no longer hold. The service README now gives 59 to 121 seconds for a large unblock, which resolves the verification finding about its old figure. That text changed after the final test run. The phrases and example block that OperatorStartupTest checks are still present, but the test was not repeated on it."
+    }
+  ],
+  "risks": [
+    "Performance is unproven on production-like hardware. The causes of the 503s and of the slow redirects are likely the busy laptop and the volume of database writes, but this is not proven. Before a public deployment, repeat all load tests on production-like hardware, including the large unblock.",
+    "Unblocking a key with very many idle links can cause 503s for unrelated visitors. Do it at a quiet time and watch the 503 rate.",
+    "With the default 60-second limit, unblocking a key with one million idle links would probably fail and leave the key blocked. The six timed unblocks in the verification report took 72 to 121 seconds. Raise SHORTENER_OPERATOR_UNBLOCK_TIMEOUT first, and do not start or restart instances during the unblock.",
+    "Until the last 1.1 instance has stopped, a confirmed block does not stop redirects served by 1.1. Do not rely on blocks before then.",
+    "One operator key can block or unblock everything, without a second approval, a rate limit or an alert (R-14). Restrict /api/v1/operator at the proxy, give each operator their own key, and review the records.",
+    "A client that accepts only active, expired and deleted can fail on the new status `blocked`. Tell API clients before the upgrade.",
+    "V7 can briefly pause requests and cause some 503s on a busy database. Let backups and long queries finish first.",
+    "The inputs contain no record of the full runbook in operations.md being carried out. The README examples and the operator API were tested. Have each operator look up a link after the upgrade, and practise a block and an unblock.",
+    "The one-hour response target depends on the on-call operator having a key and access to the operator paths. The service cannot guarantee it.",
+    "The remaining residual risks R-1 to R-20 in threat-model.md are accepted by the service owner for this release."
+  ],
+  "rollback": "Back up before the upgrade. To roll back, deploy 1.1 and leave the schema as it is; there are no down migrations. If nothing is blocked, only replace the instances. Otherwise, because 1.1 ignores blocks: (1) ask operators to stop blocking and unblocking; (2) before the first 1.1 instance starts, run the stopped_links statement in operations.md, 'Rolling back to 1.1', which saves each blocked link's expiry and then expires the link; (3) remove blocked keys from SHORTENER_API_KEYS and keep at least one other key; (4) replace all instances; (5) run the statement again; (6) follow a blocked link and expect 410. Keep the table stopped_links, because it holds the only copy of the original expiries. After upgrading again, and once every instance runs 1.2, run the documented restore statement; the stored blocks still apply. If V7 fails during the upgrade, it is rolled back, the new instance exits and 1.1 keeps running.",
+  "known_limitations": [
+    "Accepted gap: 1.1 instances ignore blocks during a deployment, so a blocked link redirects there until the last one stops.",
+    "Accepted gap: a redirect already in progress when a block is confirmed can still return 302.",
+    "Accepted gap: the same destination can come back. After a link block, the same key can shorten the URL with an alias or a small change, and any other key can shorten it too. A key block stops only that key.",
+    "Accepted gap: a restored backup or a failover that loses data forgets recent blocks. Repeat them from the log lines before letting visitors in.",
+    "Accepted gap: two links for one URL can exist after an idle link is blocked, if 1.1 creates a second link once the deadline has passed or if a create runs just as the block commits. The second link must be blocked too. If the newer of the two is the blocked one, a create returns the older, active link.",
+    "Accepted gap: an operator action that returned 503 may still have taken effect. Look the target up or repeat the action, which is harmless.",
+    "Accepted gap: a withdrawn operator key works on each instance until that instance restarts.",
+    "Accepted gap: after an unblock, the new idle period counts from the start of the action, so it can be shorter by up to the unblock time limit.",
+    "Accepted gap: idleExpiresAt can be in the past while a link is blocked.",
+    "Accepted gap: changing the grace period during a block can change whether an idle link counts as expired when it was blocked.",
+    "Accepted gap: after a rollback to 1.1, owners see stopped links as expired, with an expiresAt in the past.",
+    "Accepted gap: after a rollback to 1.1, an owner can shorten a stopped URL again, and the new link redirects.",
+    "Accepted by the service owner (R-16): the owner of a blocked link can delete it, or wait for its expiresAt, and shorten the URL again. A key block is the answer to that.",
+    "Load targets were missed in five of six rounds on 1.2 and are accepted for this release only. They still apply.",
+    "Owners are not notified of a block and are not told the reason. The create response does not show that a link is blocked; only its details do.",
+    "Block records, including reasons, are kept without automatic deletion, so reasons must not contain personal data.",
+    "Clock differences between instances were not tested, except for a visit stored slightly ahead."
+  ]
+}
