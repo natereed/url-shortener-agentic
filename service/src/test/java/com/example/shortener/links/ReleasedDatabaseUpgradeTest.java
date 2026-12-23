@@ -145,6 +145,32 @@ class ReleasedDatabaseUpgradeTest extends IntegrationTest {
     }
 
     @Test
+    @DisplayName("CR-12, CR-45, R-10: the upgrade keeps 1.0's idempotency record, and another URL with its key is still a 422")
+    void rejectsDifferentBodyForReleasedKey() {
+        long links = linkCount();
+        HttpResponse<String> reused = create(ALICE, "{\"url\":\"https://docs.example/guide#install\"}",
+                "Idempotency-Key", "mixed-up");
+        assertThat(reused.statusCode()).isEqualTo(422);
+        assertThat(problem(reused)).isEqualTo("idempotency-key-reused");
+        assertThat(linkCount()).isEqualTo(links);
+        assertThat(jdbc.sql("""
+                        SELECT count(*) FROM idempotency_keys
+                        WHERE idempotency_key = 'mixed-up' AND response_status = 200
+                          AND idle_expiry_days IS NULL AND idle_expiry_days_valid_for IS NULL""")
+                .query(Long.class).single()).isEqualTo(1);
+    }
+
+    @Test
+    @DisplayName("CR-5, CR-45: statistics still count the clicks that 1.0 recorded")
+    void countsReleasedClicks() {
+        // No test follows this link, so its one released click is all there is.
+        HttpResponse<String> stats = stats(ALICE, "1001", "?from=2026-12-23&to=2026-12-23");
+        assertThat(stats.statusCode()).isEqualTo(200);
+        assertThat(json(stats).get("totalClicks").intValue()).isEqualTo(1);
+        assertThat(json(stats).get("topReferrers").toString()).contains("news.example");
+    }
+
+    @Test
     @DisplayName("CR-12, CR-39, R-10: a create completed by a 1.0 instance replays, also if its key had expired on 1.1")
     void replaysAfterReleasedInstanceReusedExpiredKey() {
         String key = "reused-after-expiry";
