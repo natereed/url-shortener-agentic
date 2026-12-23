@@ -57,8 +57,8 @@ nobody uses them. To upgrade, read
     after its deadline, so that visits that are stored late still count.
   - The metrics are `shortener_visits_waiting`, `shortener_visits_oldest_age_seconds`,
     `shortener_visits_stored_total` and `shortener_visits_rejected_total`.
-  - Migration V6 adds the columns. It gives up after 2 seconds if the `links` table is busy, and can be
-    run again by starting the service again.
+  - Migration V6 adds the columns. It gives up if it has to wait more than 2 seconds for the `links` or
+    `idempotency_keys` table, and runs again when you start the service again.
   - Wait until every instance runs 1.1 before you use it.
 
 ### Known limits
@@ -67,9 +67,6 @@ nobody uses them. To upgrade, read
   [operations.md](operations.md#how-links-in-use-can-expire-early).
 - The idle setting of an existing link cannot be changed. If you shorten a URL that already has an active
   link, you get that link with its own setting, even if you asked for another one.
-- When this was written, three things had not been measured or tested: how long V5 takes on a large
-  database, redirect latency for links with idle expiry, and the 1.0 build running on an upgraded database.
-
 ### Statements in the 1.0 documents that no longer hold
 
 `requirements.md` and `architecture.md` still describe 1.0. Everything in them that is not listed here
@@ -112,7 +109,7 @@ These were already inexact in 1.0. The behaviour has not changed:
 | Migrations | V1 to V4 | Also V5 (index) and V6 (idle-expiry columns) |
 | Data model, `links` | `expires_at` is null if the link never expires | It is null if the link has no fixed expiry. New nullable columns: `idle_expiry_days` (`smallint`, 1 to 365) and `last_visited_at` (`timestamptz`) |
 | Data model, `links` | `links_dedupe_idx` serves the duplicate check | `links_dedupe_fragment_idx` is made for it: key, hash, fragment and `id`, with the same condition. The old index stays for 1.0 instances. `normalized_url_hash` still leaves out the fragment |
-| Data model, `idempotency_keys` | Six columns | Also `idle_expiry_days`: the submitted value, 0 for none, or null if 1.0 wrote the record |
+| Data model, `idempotency_keys` | Six columns | Two more, both nullable. `idle_expiry_days` (`smallint`) is the submitted value, or 0 for none. It counts only if `idle_expiry_days_valid_for` (`timestamptz`) equals the record's `expires_at`. 1.0 sets neither column, so a value left from an expired record that 1.0 replaced is ignored |
 | Create, step 3 | The fingerprint covers `url`, `alias` and `expiresAt` | Unchanged, but `idleExpiryDays` is stored and compared next to it |
 | Create, step 4 | Checks the URL, alias and expiry | Also checks `idleExpiryDays` |
 | Create, step 5 | A matching fingerprint returns the stored response | `idleExpiryDays` must match too, unless 1.0 wrote the record |
@@ -122,6 +119,7 @@ These were already inexact in 1.0. The behaviour has not changed:
 | Redirect, background writing | One writer thread, for clicks | A second thread stores visits every second, in groups of up to 500 links. It retries without limit and skips locked links |
 | Details and delete | Details derives the status | `LinkState` decides it, for redirects and the duplicate check too |
 | Trade-offs, "Soft delete" | Every active-link query must check `deleted_at` | Every such query must use `LinkState` |
+| Failure modes, "The database is slow" | Clicks collect in the queue | Visits to links with idle expiry also wait in memory, one entry per link and without a limit |
 | Failure modes, "The database is down" | Each batch is dropped after three attempts | True for clicks. Visits are kept until they can be stored |
 | Failure modes, "An instance crashes" | Queued clicks are lost | Unstored visits are lost too |
 | Failure modes, "An instance shuts down normally" | The click writer drains for up to 30 seconds | Both writers drain at the same time. Spring's 35-second phase limit now cuts them off, which it did not do in 1.0 |

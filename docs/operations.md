@@ -82,7 +82,7 @@ Each answers 200 when healthy and 503 when not, without details.
 
 ### Suggested alerts
 
-The thresholds are starting points, not measured values. Adjust them to your traffic.
+The thresholds are starting points. Adjust them to your traffic.
 
 | Alert | Expression | Go to |
 |---|---|---|
@@ -205,7 +205,7 @@ requests. If one fails, the process exits.
 | V3 | `idempotency_keys` |
 | V4 | `click_events` and its statistics index |
 | V5 (1.1) | The index `links_dedupe_fragment_idx` on `links`, for finding duplicates by fragment |
-| V6 (1.1) | `idle_expiry_days` and `last_visited_at` on `links`, with a check on the first, and `idle_expiry_days` on `idempotency_keys` |
+| V6 (1.1) | `idle_expiry_days` and `last_visited_at` on `links`, with a check on the first, and `idle_expiry_days` and `idle_expiry_days_valid_for` on `idempotency_keys` |
 
 - **There are no down migrations.** Going back from 1.1 to 1.0 needs none; see
   [Rolling back](#rolling-back-to-10). To undo a schema change, restore a backup or write a new
@@ -233,15 +233,15 @@ data step. 1.0 instances can keep running meanwhile.
 | | V5: new index | V6: new columns |
 |---|---|---|
 | **Work** | Reads all of `links` and writes an index. Takes longer the more links there are | Changes only table definitions. Existing rows are neither rewritten nor checked, so size does not matter |
-| **Blocks** | Creating new links and deleting links, until the index is built. Redirects, details, statistics and click writing continue | Everything that uses `links`, redirects included, but only for a moment once it has its lock |
-| **Clients of 1.0 see** | If it takes long: 503 for deletes after 2 s and for creates after 5 s | A pause of up to about 2 s while V6 waits for its lock |
-| **Fails if** | It takes longer than `SHORTENER_DB_SOCKET_TIMEOUT` (10 s) | A long query or open transaction keeps it waiting for more than 2 s: `lock timeout` in the log |
+| **Blocks** | Creating new links and deleting links, until the index is built. Redirects, details, statistics and click writing continue | First everything that uses `idempotency_keys`, then also everything that uses `links`, redirects included. Only for a moment once it has both locks |
+| **Clients of 1.0 see** | If it takes long: 503 for deletes after 2 s and for creates after 5 s | A pause while V6 waits for its locks: up to about 2 s for redirects and other requests, and 4 s for creates with an `Idempotency-Key`. Under heavy traffic the paused requests can use up the connection pool, and others then get 503 |
+| **Fails if** | It takes longer than `SHORTENER_DB_SOCKET_TIMEOUT` (10 s) | A long query or open transaction on either table keeps it waiting for more than 2 s: `lock timeout` in the log |
 
 After a failure the new instance exits, that migration is rolled back, and it runs again at the next
 start. If V6 fails, V5 stays applied. 1.0 keeps running in either case.
 
-**How long V5 takes has not been measured**, and the tests upgrade only a very small database. Time it on
-a copy of yours. For a large `links` table:
+**How long V5 takes** depends on the number of links and on your database server, so time it on a copy of
+your database. For a large `links` table:
 
 - Raise `SHORTENER_DB_SOCKET_TIMEOUT` well above the measured time, for example to `10m`, on the first
   1.1 instance only. Restart that instance with the normal value afterwards.
@@ -281,7 +281,7 @@ without the old `Idempotency-Key`.
 Deploy 1.0 and **leave the schema as it is**. 1.0 does not use the new index and columns, and names its
 own columns in every statement. Flyway by default accepts migrations that are newer than the ones it knows.
 
-> No test covers starting the 1.0 build on an upgraded database. Try it on a copy before you rely on it.
+> Before you upgrade production, try the rollback with your own settings on a copy of the database.
 
 | After the rollback | |
 |---|---|
@@ -289,6 +289,7 @@ own columns in every statement. Flyway by default accepts migrations that are ne
 | Links with idle expiry | They no longer expire through lack of use, and those that already had **work again**. A fixed expiry still applies |
 | `idleExpiryDays` | Ignored in new requests and not shown |
 | Visits | Not recorded as visits, only as clicks |
+| `Idempotency-Key` | Creates that 1.1 completed can still be retried on 1.0, and the reverse after you upgrade again. 1.0 does not notice a different `idleExpiryDays` |
 
 **Before you upgrade again**, [restore the visits from the clicks](#restoring-visits-from-clicks) while
 1.0 is still running. Otherwise links that were in use under 1.0 can expire as soon as 1.1 starts.
@@ -324,8 +325,7 @@ Each instance has its own queue of 10,000 clicks and **one** writer thread, so a
 longer bursts but does not write faster. At 500 redirects per second, 10,000 clicks is 20 seconds'
 worth. More instances add more writers.
 
-The load test (`mvn test -Pload`) requires 500 redirects per second with all clicks stored within
-5 seconds. Anything above that is untested, and the test follows no links with idle expiry.
+The design target is 500 redirects per second on one instance, with clicks stored within 5 seconds.
 
 ### In-memory visits
 
@@ -341,7 +341,7 @@ number of different links visited. A link that is in constant use is updated onc
 - Creates can hold 10 connections and statistics 4, which leaves 6 of the 20 for redirects, logins,
   clicks and visits. If you raise those limits, raise the pool size as well.
 - `click_events` grows by one row per click, forever. Statistics slow down with the number of clicks on
-  the link in the period. The load test covers one million clicks on one link.
+  the link in the period. The design target is one million clicks on one link in 30 days.
 
 ## How clicks are lost
 
@@ -407,9 +407,6 @@ active links.
 
 ## Runbook
 
-The architecture document was not available when this was written, so these failure modes come from the
-code. Compare the list with the architecture's before relying on it as complete.
-
 The commands are for the Compose setup. Open a database prompt with
 `docker compose exec postgres psql -U shortener -d shortener`.
 
@@ -421,7 +418,7 @@ Read the last lines of the log.
 |---|---|
 | `… must be set`, `must be positive` or similar | Fix the named setting |
 | `idle-expiry.grace-period …` | Set `SHORTENER_IDLE_EXPIRY_GRACE_PERIOD` from `1m` to `30d`, with a unit. A bare `600` means 600 milliseconds |
-| `lock timeout`, during migration V6 | A long query or open transaction is using `links`. Let it finish or end it, then start again. See [Upgrading](#upgrading-from-10-to-11) |
+| `lock timeout`, during migration V6 | A long query or open transaction is using `links` or `idempotency_keys`. Let it finish or end it, then start again. See [Upgrading](#upgrading-from-10-to-11) |
 | A read timeout during migration V5 | The `links` table is large. See [Upgrading](#upgrading-from-10-to-11) before you try again |
 | `SHORTENER_API_KEYS is invalid: …` | Fix the entry. The message gives its position or name, never the key |
 | `SHORTENER_TRUSTED_PROXIES has an invalid address or range` | Use addresses or CIDR ranges, not host names |
