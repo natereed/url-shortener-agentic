@@ -1,113 +1,119 @@
 # Impact analysis: URL shortener 1.1
 
-This analysis is based on reading the baseline code; nothing was run. Citations are relative to the baseline folder. Statements about Flyway, PostgreSQL, Spring and Tomcat behaviour that the baseline does not show are marked *(framework)*. The task breakdown has a test for each one the design depends on.
+This analysis is based on reading the baseline code. Nothing was built, run or measured for it. Points that rest on expected PostgreSQL, Flyway or Spring behaviour are listed under Risks, each with a test that settles it.
 
-**Summary**
+**Main conclusions**
 
-- **Bug:** the duplicate check compares a hash of the URL without its fragment. Stored links are correct, and each row's `url` still has its fragment. The fix therefore compares fragments at lookup time and needs no migration or data repair.
-- **Refactor:** the active/expired rule does exist twice, as the change request suspected. It moves into one component.
-- **Enhancement:** two nullable columns on `links`, one on `idempotency_keys`, and a background visit writer that is separate from the click writer.
-- **Points for the change-request owner:**
-  - CR-17, CR-21 and CR-30 cannot all hold for a visit made at the very end of the grace period (R-3).
-  - CR-42 is probably wider than what the service does today (R-10).
+- **Fragment bug:** the fragment is cut off before the duplicate check. The fix compares fragments in the duplicate query and keeps the stored hash as it is. It then works for 1.0's rows, including those 1.0 writes during a deployment, without rewriting data.
+- **Refactor:** the active/expired rule moves into one SQL expression that every read uses. The enhancement reuses it when storing visits.
+- **Idle expiry:** two nullable columns on `links`, and a per-instance map of latest visits, written every second by its own thread.
+- **Idempotency:** 1.0 ignored `idleExpiryDays`, so simply adding it to the request hash would break some retries. A separate marker column avoids this.
 
 ## Root cause
 
-### How it happens
+**How the bug happens.** A client creates `/guide#install`, then the same key submits `/guide#troubleshooting`.
 
-Example: one API key submits `https://example.com/guide#install`, then `https://example.com/guide#troubleshooting`.
+1. `UrlPolicy.check` finds the `#` (`service/src/main/java/com/example/shortener/links/UrlPolicy.java:86`) and keeps only the text before it (`service/src/main/java/com/example/shortener/links/UrlPolicy.java:87`). Both URLs get the same `normalized` value (`service/src/main/java/com/example/shortener/links/UrlPolicy.java:88`).
+2. `LinkService` hashes that value (`service/src/main/java/com/example/shortener/links/LinkService.java:136`). The hash is the only form of the URL used from here on in the check.
+3. Without an alias, it locks on the key and hash (`service/src/main/java/com/example/shortener/links/LinkService.java:143`) and looks for a duplicate (`service/src/main/java/com/example/shortener/links/LinkService.java:144`).
+4. The query matches on owner and hash (`service/src/main/java/com/example/shortener/links/LinkRepository.java:42`) and never looks at the stored `url`. It returns the oldest match (`service/src/main/java/com/example/shortener/links/LinkRepository.java:45`), which is the `#install` link.
+5. The service answers 200 with that link (`service/src/main/java/com/example/shortener/links/LinkService.java:152`). The body shows the first URL, so an attentive client could notice.
+6. The redirect sends the stored URL (`service/src/main/java/com/example/shortener/redirects/RedirectController.java:104`), so visitors land on the wrong section. The redirect itself is correct.
 
-1. The controller passes the submitted text on unchanged (`service/src/main/java/com/example/shortener/api/LinkController.java:108`), and `LinkService` validates it (`service/src/main/java/com/example/shortener/links/LinkService.java:219`).
-2. `UrlPolicy.check` finds the first `#` (`service/src/main/java/com/example/shortener/links/UrlPolicy.java:86`) and cuts the URL there (`service/src/main/java/com/example/shortener/links/UrlPolicy.java:87`). The normalized value, `https://example.com/guide`, is the same for both requests (`service/src/main/java/com/example/shortener/links/UrlPolicy.java:88`).
-3. `LinkService` hashes that value (`service/src/main/java/com/example/shortener/links/LinkService.java:136`), so both requests have the same hash and take the same lock (`service/src/main/java/com/example/shortener/links/LinkService.java:143`).
-4. The first request finds no duplicate and inserts a link. The row holds the full URL, fragment included, and the hash without it (`service/src/main/java/com/example/shortener/links/LinkService.java:168`).
-5. The second request looks for an active link by owner and hash only (`service/src/main/java/com/example/shortener/links/LinkRepository.java:42`). It finds the first link, and nothing compares the two URLs.
-6. The service answers 200 with the first link (`service/src/main/java/com/example/shortener/links/LinkService.java:152`). Its `url` and its redirect (`service/src/main/java/com/example/shortener/redirects/RedirectController.java:104`) lead to `#install`.
+The code does what baseline FR-16 asks (`requirements.md:38`), and the baseline named this consequence as an open question (`requirements.md:194`). The requirement was wrong, not its implementation. A test asserts the behaviour (`service/src/test/java/com/example/shortener/links/CreateLinkTest.java:125`).
 
-This is the behaviour that the baseline specified (`requirements.md:38`, `requirements.md:194`), not a coding slip. Tests and the contract assert it too (`service/src/test/java/com/example/shortener/links/CreateLinkTest.java:125`, `openapi.yaml:59`).
+Requests with an alias skip the check (`service/src/main/java/com/example/shortener/links/LinkService.java:139`), so they are not affected.
 
-Requests with an alias skip the check (`service/src/main/java/com/example/shortener/links/LinkService.java:139`) and are not affected.
-
-### What is already wrong in stored data
+**What is wrong in stored data**
 
 | Data | State |
 |---|---|
-| `links.url` | Correct. It is stored exactly as submitted (`service/src/main/resources/db/migration/V2__create_links.sql:9`) |
-| `links.normalized_url_hash` | Correct for its definition, but it cannot tell fragments apart (`service/src/main/resources/db/migration/V2__create_links.sql:10`) |
-| Links that should exist | Missing. The second request created no row, so nothing records which URL was wanted |
-| `idempotency_keys` | Some 200 records hold a response for the wrong fragment. They replay until they expire, 24 hours by default (`service/src/main/resources/application.yaml:11`). The record has only a hash of the request, so these cannot be identified |
-| `click_events` | Visitors meant for the second URL were sent to the first, and count as clicks on that link. They cannot be separated |
+| `links.url` | Correct. It is the first requester's URL exactly as submitted |
+| `links.normalized_url_hash` (`service/src/main/resources/db/migration/V2__create_links.sql:10`) | Omits the fragment on every row. Harmless once the query also compares the fragment |
+| Missing links | The second requester's URL was never stored, so affected requests cannot be found or repaired |
+| `idempotency_keys.response_body` (`service/src/main/resources/db/migration/V3__create_idempotency_keys.sql:6`) | May hold a 200 with the wrong link. It is replayed until the record expires, 24 hours by default. The change request accepts this |
+| `click_events` | Clicks meant for several fragments are counted on one link. They cannot be separated |
 
-Nothing here can be repaired reliably, which matches the change request's assumption that past mix-ups are not repaired. Because `url` is intact, CR-4 needs no data change.
+Requesters who were given the same link also share its expiry and deletion.
 
 ## Impacted components
 
-### Modules
+### Code
 
-| Module | Impact | Requirements |
+| Component | Change | Requirements |
 |---|---|---|
-| `UrlPolicy` | `ValidUrl` also returns the fragment (`service/src/main/java/com/example/shortener/links/UrlPolicy.java:38`). `normalized` stays as it is | CR-1 to CR-4 |
-| `LinkRepository` | Duplicate query (`service/src/main/java/com/example/shortener/links/LinkRepository.java:39`), column list (`service/src/main/java/com/example/shortener/links/LinkRepository.java:16`), insert (`service/src/main/java/com/example/shortener/links/LinkRepository.java:55`), and a new visit update | CR-1 to CR-6, CR-8, CR-13, CR-15, CR-16, CR-21 |
-| `LinkService` | Duplicate check (`service/src/main/java/com/example/shortener/links/LinkService.java:144`), validation (`service/src/main/java/com/example/shortener/links/LinkService.java:213`), idempotency comparison (`service/src/main/java/com/example/shortener/links/LinkService.java:125`) | CR-1, CR-2, CR-6, CR-8 to CR-13 |
-| `Link` | Loses `status` (`service/src/main/java/com/example/shortener/links/Link.java:11`) and gains the idle setting and latest visit | CR-6, CR-14, CR-15 |
-| `CreateLinkCommand`, `CreateLinkRequest` | New field. Today every non-string value is marked as the wrong type (`service/src/main/java/com/example/shortener/api/CreateLinkRequest.java:56`), so numbers need their own handling | CR-8, CR-9, CR-10 |
-| `IdempotencyRepository` | Reads and writes the idle setting that the request had (`service/src/main/java/com/example/shortener/links/IdempotencyRepository.java:28`, `service/src/main/java/com/example/shortener/links/IdempotencyRepository.java:41`) | CR-11, CR-12 |
-| `RedirectController` | Uses the shared state decision (`service/src/main/java/com/example/shortener/redirects/RedirectController.java:95`) and records a visit separately from the click (`service/src/main/java/com/example/shortener/redirects/RedirectController.java:101`) | CR-6, CR-15, CR-17, CR-20, CR-28, CR-29 |
-| `LinkResponse`, `LinkDetailsResponse` | Two optional fields. Status comes from the shared decision (`service/src/main/java/com/example/shortener/api/LinkDetailsResponse.java:25`) | CR-6, CR-23 to CR-27 |
-| `LinkController` | Rendering of create and details (`service/src/main/java/com/example/shortener/api/LinkController.java:112`, `service/src/main/java/com/example/shortener/api/LinkController.java:130`) and its API descriptions (`service/src/main/java/com/example/shortener/api/LinkController.java:66`) | CR-6, CR-23, CR-26, CR-48 |
-| `ClickWriter` | Shutdown only: it must drain at the same time as the visit writer (`service/src/main/java/com/example/shortener/analytics/ClickWriter.java:57`) | CR-31 |
-| `OpenApiConfig`, `CodeParameter`, `StatsController` | Documentation of 400 (`service/src/main/java/com/example/shortener/api/CodeParameter.java:15`, `service/src/main/java/com/example/shortener/api/StatsController.java:51`) and the version (`service/src/main/java/com/example/shortener/api/OpenApiConfig.java:46`) | CR-43, CR-48 |
-| New: `LinkLifecycle`, `PendingVisits`, `VisitWriter`, visit metrics | See Design | CR-6, CR-14 to CR-22, CR-28 to CR-34 |
+| `UrlPolicy.ValidUrl` (`service/src/main/java/com/example/shortener/links/UrlPolicy.java:38`) | Also returns the fragment: from `#` onwards, or an empty string. `normalized` stays without it | CR-1, CR-3 |
+| `LinkRepository.findActiveDuplicate` (`service/src/main/java/com/example/shortener/links/LinkRepository.java:39`) | Compares the fragment, then uses the shared state rule | CR-1 to CR-4, CR-6, CR-22 |
+| `LinkRepository` column list, insert and mapping (`service/src/main/java/com/example/shortener/links/LinkRepository.java:16`, `service/src/main/java/com/example/shortener/links/LinkRepository.java:55`, `service/src/main/java/com/example/shortener/links/LinkRepository.java:97`) | Return status, idle setting and idle deadline | CR-6, CR-8, CR-23 |
+| `Link` (`service/src/main/java/com/example/shortener/links/Link.java:5`) | Carries the decided status and idle values. `status(now)` (`service/src/main/java/com/example/shortener/links/Link.java:11`) is removed | CR-6, CR-23 |
+| `LinkService` | Passes the fragment and idle setting on, validates the new field after `expiresAt` (`service/src/main/java/com/example/shortener/links/LinkService.java:231`), and accepts visits | CR-1, CR-8 to CR-13, CR-15 |
+| `CreateLinkCommand` (`service/src/main/java/com/example/shortener/links/CreateLinkCommand.java:7`) | New numeric value. `fingerprint()` (`service/src/main/java/com/example/shortener/links/CreateLinkCommand.java:18`) does **not** change | CR-8, CR-11, CR-12 |
+| `IdempotencyRepository` find and save (`service/src/main/java/com/example/shortener/links/IdempotencyRepository.java:28`, `service/src/main/java/com/example/shortener/links/IdempotencyRepository.java:41`) | Read and write the idle marker | CR-11, CR-12 |
+| `CreateLinkRequest` (`service/src/main/java/com/example/shortener/api/CreateLinkRequest.java:48`) | Reads the number. The existing `value` helper marks every non-string as a wrong type (`service/src/main/java/com/example/shortener/api/CreateLinkRequest.java:56`), so it cannot be reused | CR-8, CR-9 |
+| `LinkResponse` (`service/src/main/java/com/example/shortener/api/LinkResponse.java:35`) | Two new fields, left out when null. The details response includes them because it unwraps this record (`service/src/main/java/com/example/shortener/api/LinkDetailsResponse.java:12`) | CR-23, CR-24, CR-26, CR-27 |
+| `LinkDetailsResponse` (`service/src/main/java/com/example/shortener/api/LinkDetailsResponse.java:25`) | Uses the decided status. New description of `expired` | CR-6, CR-25, CR-48 |
+| `RedirectController` (`service/src/main/java/com/example/shortener/redirects/RedirectController.java:95`) | Uses the decided status, and records a visit separately from the click | CR-6, CR-15, CR-20, CR-28, CR-29 |
+| `ClickWriter` (`service/src/main/java/com/example/shortener/analytics/ClickWriter.java:57`) | Shutdown only: must drain in parallel with the new visit writer | CR-31 |
+| `ShortenerProperties` (`service/src/main/java/com/example/shortener/config/ShortenerProperties.java:14`) | New grace-period setting with validation | CR-18 |
+| New, in `links` | `LinkState` (the rule), `VisitTracker` (the map), `VisitWriter` (the thread) and visit metrics | CR-6, CR-15 to CR-21, CR-28 to CR-34 |
 
 ### API operations
 
-| Operation | Impact | Requirements |
+| Operation | Change | Requirements |
 |---|---|---|
-| `POST /api/v1/links` | Fragment rule, new optional input, two optional output fields | CR-1 to CR-4, CR-8 to CR-13, CR-26, CR-27 |
-| `GET /{code}` | Idle expiry gives 410, and a 302 restarts the period. 400 is documented | CR-15, CR-17, CR-20, CR-22, CR-28, CR-35, CR-43 |
-| `GET /api/v1/links/{code}` | Two optional fields, wider meaning of `expired`. 400 is documented | CR-23 to CR-25, CR-27, CR-43 |
-| `DELETE /api/v1/links/{code}` | Behaviour unchanged. 400 is documented | CR-22, CR-43 |
-| `GET /api/v1/links/{code}/stats` | Behaviour unchanged. Its existing 400 covers only validation errors (`service/src/main/java/com/example/shortener/api/OpenApiConfig.java:113`) and must also allow `malformed-request` | CR-22, CR-43 |
+| `POST /api/v1/links` | New input and output fields, new duplicate rule. Its description says that the fragment is removed (`service/src/main/java/com/example/shortener/api/LinkController.java:66`) | CR-1 to CR-3, CR-8 to CR-13, CR-26, CR-48 |
+| `GET /api/v1/links/{code}` | New fields and meaning of `expired`; 400 documented (`service/src/main/java/com/example/shortener/api/LinkController.java:120`) | CR-23 to CR-25, CR-43 |
+| `DELETE /api/v1/links/{code}` | Only the 400 is documented (`service/src/main/java/com/example/shortener/api/LinkController.java:139`) | CR-43 |
+| `GET /api/v1/links/{code}/stats` | The existing 400 covers only invalid periods (`service/src/main/java/com/example/shortener/api/StatsController.java:51`), so it must also allow `malformed-request` | CR-43 |
+| `GET /{code}` | Idle links can expire; 400 documented (`service/src/main/java/com/example/shortener/redirects/RedirectController.java:82`) | CR-17, CR-20, CR-43 |
 
-### Tables, indexes and settings
+**Encoded slashes.** The firewall rejects such paths deliberately (`service/src/main/java/com/example/shortener/security/SecurityConfig.java:71`), and its handler answers 400 `malformed-request` (`service/src/main/java/com/example/shortener/security/SecurityConfig.java:89`). The code parameter's description says "404, not 400" (`service/src/main/java/com/example/shortener/api/CodeParameter.java:15`), as does the contract (`openapi.yaml:546`). Only the text is wrong (CR-41 to CR-43). The rejection happens before authentication, so management paths also get 400 without a key.
 
-| Item | Impact | Requirements |
+### Tables and indexes
+
+| Object | Change | Requirements |
 |---|---|---|
-| `links` | Two nullable columns, `idle_expiry_days` and `last_visited_at` (`service/src/main/resources/db/migration/V2__create_links.sql:5`). Until now the only update to a link was its deletion (`service/src/main/java/com/example/shortener/links/LinkRepository.java:77`); idle links will be updated regularly | CR-8, CR-10, CR-15, CR-37 to CR-39 |
-| `idempotency_keys` | One nullable column, `idle_expiry_days` (`service/src/main/resources/db/migration/V3__create_idempotency_keys.sql:1`) | CR-11, CR-12, CR-39 |
-| `links_dedupe_idx` | Unchanged and still used. The fragment is checked on the rows it finds (`service/src/main/resources/db/migration/V2__create_links.sql:21`) | CR-1 to CR-4 |
-| New setting `shortener.idle-grace-period` (`SHORTENER_IDLE_GRACE_PERIOD`), default `10m` | Added to `application.yaml` and checked in `ShortenerProperties` (`service/src/main/java/com/example/shortener/config/ShortenerProperties.java:30`) | CR-18 |
-| `clicks.drain-limit` | Also limits the visit drain (`service/src/main/resources/application.yaml:29`) | CR-31 |
+| `links` (`service/src/main/resources/db/migration/V2__create_links.sql:5`) | `idle_expiry_days smallint` and `last_visited_at timestamptz`, both nullable | CR-8, CR-10, CR-15, CR-37 |
+| `links_dedupe_idx` (`service/src/main/resources/db/migration/V2__create_links.sql:21`) | Unchanged | CR-39 |
+| New `links_dedupe_fragment_idx` | Key, hash and fragment, with the same condition as `links_dedupe_idx` | CR-1, CR-2, CR-38 |
+| `idempotency_keys` (`service/src/main/resources/db/migration/V3__create_idempotency_keys.sql:1`) | `idle_expiry_days smallint`, nullable | CR-11, CR-12 |
 
-### Tests, build and documents
+### Configuration, build and tests
 
-- `CreateLinkTest.returnsDuplicate` must change, because it expects `#a` and `#b` to match (`service/src/test/java/com/example/shortener/links/CreateLinkTest.java:123`).
-- The change request also expects the fragment cases of `UrlPolicyTest.normalizes` to change (`service/src/test/java/com/example/shortener/links/UrlPolicyTest.java:26`). With this design their expected values stay true, because `normalized` is still the comparison key without the fragment. The test should gain the expected fragment and a new display name.
-- `TestProperties` calls the `ShortenerProperties` constructor by position (`service/src/test/java/com/example/shortener/TestProperties.java:34`), so the new setting requires an edit there. This belongs to the enhancement, not the refactor.
-- `TraceabilityTest` fixes the number of ids and does not recognise `CR-n` (`service/src/test/java/com/example/shortener/TraceabilityTest.java:24`, `service/src/test/java/com/example/shortener/TraceabilityTest.java:25`). It must be extended for CR-46.
-- The contract exists twice: `openapi.yaml` and the copy that the test reads (`service/src/test/java/com/example/shortener/OpenApiExportTest.java:33`). Both must change for CR-43 and CR-48.
-- If the version becomes 1.1.0, the jar name changes in `service/pom.xml:15`, `service/Dockerfile:7`, `service/Dockerfile:18` and `docs/README.md:58`.
-- There are two READMEs, `docs/README.md` and `service/README.md`. CR-49 affects both.
+- **New setting:** `shortener.idle-expiry.grace-period`, from `SHORTENER_IDLE_EXPIRY_GRACE_PERIOD`, default `10m` (CR-18).
+- **Test helper:** `TestProperties` calls the configuration constructor directly (`service/src/test/java/com/example/shortener/TestProperties.java:34`), so the new setting requires an edit there. This falls in the enhancement, not the refactor.
+- **Contract check:** it requires identical response statuses (`service/src/test/java/com/example/shortener/OpenApiExportTest.java:51`) and property names (`service/src/test/java/com/example/shortener/OpenApiExportTest.java:68`). Annotations, the contract and its copy in `service/src/test/resources/contract/openapi.yaml` must change together (CR-48).
+- **Traceability check:** it expects exactly 66 mitigations (`service/src/test/java/com/example/shortener/TraceabilityTest.java:24`) and does not recognise CR ids (`service/src/test/java/com/example/shortener/TraceabilityTest.java:25`). It must be extended (CR-46).
+- **Load test:** it asserts an exact total number of clicks (`service/src/test/java/com/example/shortener/LoadTest.java:73`), so a second redirect test must not disturb that count (CR-47).
+- **Version 1.0.0** is written in `service/pom.xml:15`, `service/Dockerfile:7`, `service/Dockerfile:18`, `service/src/main/java/com/example/shortener/api/OpenApiConfig.java:46`, `openapi.yaml:4` and `docs/README.md:58`.
 
-### Looks related, but is not affected
+### Documentation
 
-- **Statistics.** They find the link in any state (`service/src/main/java/com/example/shortener/analytics/StatsService.java:55`) and read only `click_events`, so CR-22 holds without a change.
-- **Click queue, click storage and visitor hash.** Visits do not pass through them (`service/src/main/java/com/example/shortener/analytics/QueueingClickRecorder.java:24`, `service/src/main/java/com/example/shortener/analytics/JdbcClickStore.java:24`).
-- **Codes and aliases.** Codes stay reserved through the unique constraint (`service/src/main/resources/db/migration/V2__create_links.sql:15`), whatever the link's state.
-- **Default expiry.** It is applied before the insert (`service/src/main/java/com/example/shortener/links/LinkService.java:230`) and simply becomes `expiresAt` of an idle link.
-- **Idempotency cleanup.** Its `expires_at` is the record's own expiry, not a link's (`service/src/main/java/com/example/shortener/links/IdempotencyRepository.java:69`).
-- **The request firewall.** CR-41 keeps it as it is (`service/src/main/java/com/example/shortener/security/SecurityConfig.java:74`).
-
-### Where the documents differ from the code
-
-| Document says | Code does |
+| Text to correct | Requirement |
 |---|---|
-| A value that cannot be a code gives 404 (`architecture.md:218`), "not 400" (`openapi.yaml:546`) | An encoded slash gives 400 before any controller runs (`service/src/main/java/com/example/shortener/security/SecurityConfig.java:87`), as tested in `service/src/test/java/com/example/shortener/ErrorsAndOperationsTest.java:70`. This is the contradiction in CR-43 |
-| The create flow has no limit on concurrent creates (`architecture.md:188`) | A create may first wait for one of 10 permits (`service/src/main/java/com/example/shortener/links/LinkService.java:95`). Its time is read before that wait (`service/src/main/java/com/example/shortener/links/LinkService.java:91`), so the duplicate check may use a time that is several seconds old |
-| Details derive the status (`architecture.md:244`); a second copy of the rule is not mentioned | The rule exists in Java (`service/src/main/java/com/example/shortener/links/Link.java:15`) and in SQL (`service/src/main/java/com/example/shortener/links/LinkRepository.java:44`) |
-| `api` calls `links` (`architecture.md:34`) | `api` also calls `analytics` (`service/src/main/java/com/example/shortener/api/StatsController.java:5`), and `redirects` uses `api` and `security` (`service/src/main/java/com/example/shortener/redirects/RedirectController.java:3`, `service/src/main/java/com/example/shortener/redirects/RedirectController.java:8`) |
+| Fragment rule: `openapi.yaml:60`, `docs/README.md:229` | CR-48, CR-49 |
+| Fields that an idempotent retry compares: `docs/README.md:236` | CR-49 |
+| Meaning of `expired`: `openapi.yaml:743` | CR-48 |
+| Migrations, and what waits in memory: `docs/operations.md:174`, `docs/operations.md:15` | CR-50 |
 
-The two copies of the rule agree today: both treat a link as expired from exactly `expiresAt`. The refactor therefore does not have to choose between them.
+There are two READMEs. `docs/README.md` holds the full API and settings reference, and `service/README.md` is a short version. Both need idle expiry and the new setting.
+
+### Related, but not affected
+
+- **Statistics.** `StatsService` reads the link only for ownership and id (`service/src/main/java/com/example/shortener/analytics/StatsService.java:55`) and ignores its status.
+- **Click pipeline.** `click_events`, `ClickQueue`, `JdbcClickStore`, `QueueingClickRecorder` and the `ClickRecorder` interface keep their behaviour. Idle expiry does not read clicks, because clicks may be dropped (CR-29).
+- **Soft delete** (`service/src/main/java/com/example/shortener/links/LinkRepository.java:75`) works in any state.
+- **Codes and aliases.** The unique code constraint already prevents reuse after any kind of expiry (CR-22).
+- **Security, rate limits, health checks and `IdempotencyCleaner`.** The firewall settings do not change (CR-41).
+- **`UrlPolicyTest.normalizes`.** The change request expects its fragment cases to change. In this design `normalized` still excludes the fragment, so they still pass. Only `CreateLinkTest.returnsDuplicate` must change its assertion. The other test needs a clearer name and new fragment cases.
+
+### Where the architecture document and the code differ
+
+- **State rule.** The document describes status only under details (`architecture.md:244`). The code has the rule twice, as the change request suspected: in `service/src/main/java/com/example/shortener/links/Link.java:15` and `service/src/main/java/com/example/shortener/links/LinkRepository.java:44`. **Confirmed.** The index also repeats the "not deleted" part (`service/src/main/resources/db/migration/V2__create_links.sql:22`).
+- **Malformed codes.** The document says that they get 404 (`architecture.md:218`). The firewall answers some of them with 400 first.
+- **Limit on creates.** The code allows 10 creates at a time (`service/src/main/java/com/example/shortener/links/LinkService.java:65`). The document does not mention this.
+- **Package dependencies.** The document says that `redirects` calls `links` (`architecture.md:34`). It also uses `api` and `security` (`service/src/main/java/com/example/shortener/redirects/RedirectController.java:3`, `service/src/main/java/com/example/shortener/redirects/RedirectController.java:8`).
+- **No-op `ClickRecorder`.** The document mentions one (`architecture.md:38`). It no longer exists.
 
 ## Data flows
 
@@ -115,240 +121,227 @@ The two copies of the rule agree today: both treat a link as expired from exactl
 
 | Step | Before | After |
 |---|---|---|
-| Validate | `url`, `alias`, `expiresAt` | Also `idleExpiryDays`, reported together with the others (CR-9) |
-| Idempotency lookup | Compares a hash of the three fields | Also compares `idleExpiryDays`, unless 1.0 wrote the record (CR-11, CR-12) |
-| Lock | Owner and hash without the fragment | The same lock, so 1.0 and 1.1 instances exclude each other |
-| Find a duplicate | Owner and hash; expiry is decided in SQL | Owner, hash **and fragment**. The rows are locked, and `LinkLifecycle` picks the first active one |
-| Insert | 7 values | Also `idle_expiry_days`. `last_visited_at` stays null |
-| Respond | 5 fields | Two more for an idle link only (CR-26, CR-27) |
+| Read the body | `url`, `alias`, `expiresAt`; other fields ignored | Also `idleExpiryDays`, as a number |
+| Validate | Errors are collected and reported after the idempotency lookup (`service/src/main/java/com/example/shortener/links/LinkService.java:132`) | Same, with the new field last |
+| Idempotency | Compare `request_hash` (`service/src/main/java/com/example/shortener/links/LinkService.java:125`) | Compare `request_hash`, then the idle marker if the record has one |
+| Lock | Key and fragment-free hash | Unchanged, so 1.0 and 1.1 exclude each other |
+| Find a duplicate | Same key and hash, active | Same key, hash **and fragment**, active by the shared rule |
+| Insert | Seven columns (`service/src/main/java/com/example/shortener/links/LinkRepository.java:59`) | Also `idle_expiry_days` |
+| Respond | Five fields | Same five, plus two for an idle link |
 
 ### Redirect
 
-| Step | Before | After |
-|---|---|---|
-| Read the link | One query by code (`service/src/main/java/com/example/shortener/redirects/RedirectController.java:89`) | The same query with two more columns |
-| Decide | `link.status(now)` | `LinkLifecycle`, using the stop time |
-| Record, for `GET` only | Click to the queue | First the visit, if the link is idle, into `PendingVisits`. Then the click, as before. Each has its own error handling |
-| Respond | 302 | 302, without waiting for either |
+- **Before:** read the link, take the time (`service/src/main/java/com/example/shortener/redirects/RedirectController.java:94`), decide the status in Java, record a click for `GET`, and answer 302.
+- **After:** take the time, then read the link with its status already decided for that time. For a `GET` of an active idle link, put the visit in the in-memory map. Then record the click as before and answer 302.
 
-### Click and visit writing
+The visit is recorded before the click and outside the click's `try` block (`service/src/main/java/com/example/shortener/redirects/RedirectController.java:110`), so a failing click recorder cannot prevent it.
 
-- **Clicks, before and after:** unchanged. The queue is bounded, batches are inserted, and a batch is dropped after three failures (`service/src/main/java/com/example/shortener/analytics/ClickWriter.java:111`).
-- **Visits, new:** `PendingVisits` keeps the latest time per link. Every second, `VisitWriter` does the following in one transaction for each group of up to 500 links:
-  1. Lock the rows, skipping those that another transaction holds.
-  2. Read the clock, then let `LinkLifecycle` decide whether each link is still active.
-  3. Set `last_visited_at` to the later of the stored and the new time, for active links only.
+### Click writing and visit writing
 
-  An entry is removed from memory only after the commit, and only if no newer visit has replaced it. After a failure or a skipped row, it stays for the next round.
+- **Clicks, before and after:** a bounded queue, batches of up to 500 and three attempts, after which the batch is dropped (`service/src/main/java/com/example/shortener/analytics/ClickWriter.java:111`). Unchanged.
+- **Visits, new:** the map holds the latest visit per idle link. Every second, a separate thread:
+  1. takes a snapshot of the map, in groups of at most 500 links
+  2. locks the rows that are free, skipping locked ones
+  3. updates `last_visited_at` where the visit is newer and the link will still be active in 5 seconds
+  4. removes the handled entries, unless a newer visit has arrived.
+
+  Skipped or failed entries stay in the map and are tried again a second later, without a limit.
 
 ### Details
 
-Before, the status came from `expiresAt` and `deletedAt`. After, it comes from `LinkLifecycle`, and idle links also show `idleExpiryDays` and `idleExpiresAt`. The state comes only from the database, never from an instance's pending visits, so all instances agree (CR-34).
+- **Before:** read by code and owner, then `Link.status(now)`.
+- **After:** the same read returns the status and the idle deadline. For an idle link the response adds `idleExpiryDays` and the deadline. The deadline ignores the grace period, while the status includes it, so a link can be `active` with a deadline in the past (CR-23, CR-25).
 
 ## Compatibility
 
 ### Existing clients
 
-- They need to send nothing new, and links without idle expiry give exactly the same fields as before (CR-27). Existing tests check the field list (`service/src/test/java/com/example/shortener/links/CreateLinkTest.java:38`).
-- **Visible change:** a request for the same page with a different fragment now gives 201 and a new code instead of 200 (CR-1).
-- **Visible change:** a client that already sends `idleExpiryDays`, which 1.0 ignores, will see it validated and applied.
+- Requests without `idleExpiryDays` get responses with exactly the 1.0 fields (CR-27). `CreateLinkTest.createsLink` already checks this (`service/src/test/java/com/example/shortener/links/CreateLinkTest.java:38`).
+- **Intended change:** URLs that differ in the fragment now give 201 with a new code, where 1.0 gave 200.
+- A client that already sends `idleExpiryDays`, which 1.0 ignored, will see it validated and applied.
 
 ### Existing rows
 
-- Links have null in both new columns, which means no idle expiry (CR-10). No existing row is rewritten (CR-5).
-- The hash of existing links stays valid, because its definition does not change (CR-4).
-- Existing idempotency records have null in the new column. Null means "written by 1.0, which did not look at `idleExpiryDays`", so that field is not compared. This matters for a client that already sent the field: its unchanged retry must be replayed, not answered with 422 (CR-12).
+- Migrations rewrite no rows. New columns are null, which means no idle expiry (CR-5, CR-10).
+- The fragment is read from the stored `url`, so 1.0's links are compared correctly without a backfill (CR-4).
+- `request_hash` is computed as in 1.0, so existing idempotency records still match (CR-12).
 
-### Old and new instances side by side
+### Old and new instances together
 
 | Situation | Result |
 |---|---|
-| 1.0 runs against the new schema | Works. Its statements name their columns (`service/src/main/java/com/example/shortener/links/LinkRepository.java:59`, `service/src/main/java/com/example/shortener/links/IdempotencyRepository.java:44`), and the new ones are nullable (CR-39) |
-| A 1.0 instance restarts after the migration | Expected to start: Flyway by default ignores applied migrations that are newer than those it knows *(framework)*. T-20 checks this |
-| 1.0 creates a link | Its hash and URL have the form that 1.1 expects, so CR-1 to CR-3 apply to it (CR-40) |
-| 1.0 gets a request for another fragment of a link made by 1.1 | It returns the existing link, by 1.0's rules. The bug is only gone once all instances run 1.1 |
-| Both get the same create at once | They take the same lock, so one link results (CR-2) |
-| An idempotent create moves between versions | It is replayed in both directions, because the existing hash is unchanged. 1.0 ignores `idleExpiryDays`, as it always did |
-| 1.0 serves an idle link | It redirects without restarting the period, and also after the stop time. Clients should use idle expiry only after the deployment |
+| 1.0 reads or writes the upgraded tables | Works. It names its columns in every query and insert, and the new ones are nullable |
+| 1.0 and 1.1 create the same URL at once | One link. Both use the same lock and hash |
+| 1.0 creates a link after the upgrade | It has a full `url` and a fragment-free hash, like every row, so 1.1 handles it (CR-40) |
+| 1.0 looks for a duplicate among 1.1's links | It returns the oldest link with the same base URL, by 1.0's rules (CR-39) |
+| A create with an `Idempotency-Key` moves between versions | It replays in both directions, because `request_hash` is the same |
+| 1.0 serves an idle link | It redirects without storing a visit, even after the link has idled out |
+| 1.0's duplicate check meets an idled-out link | It treats the link as active and returns it |
 
-**One accepted gap:** when 1.0 replaces an expired idempotency record that 1.1 wrote, it leaves the old value in the new column. A later retry on 1.1 could then get 422. This needs a key that is reused after the retention period while both versions run.
+The last two rows are why clients should use `idleExpiryDays` only once all instances run 1.1. The shortest period is one day. A link created during a deployment therefore cannot idle out within its first 24 hours, whichever instance serves its visits.
 
-### The migration itself
+**Locks while migrating.** 1.0 instances keep running at this time:
 
-- Adding nullable columns does not rewrite the table *(framework)*, so the time does not depend on the number of links (CR-38). This matters because a statement fails after 10 seconds without a reply (`docs/operations.md:183`).
-- It needs a short exclusive lock on `links`. If it had to wait behind a statistics transaction, which may run for 5 seconds (`service/src/main/resources/application.yaml:35`), all redirects would queue behind it. The migration must therefore use a short lock timeout and retry (R-6).
+- **The new index** blocks creates and deletes until it is built, but not redirects. Creates or deletes that exceed their timeouts get 503.
+- **The new columns** need a very short exclusive lock on `links`. A long statistics request can delay it, and redirects then queue behind it. The migration therefore gives up after 2 seconds (see R-4).
 
 ## Design
 
-### Bug fix: compare the fragment when looking for a duplicate
+### Bug fix: compare the fragment in the query
 
-`UrlPolicy.check` returns the fragment as submitted: empty if there is no `#`, otherwise from the first `#` onwards. A bare `#` therefore differs from no fragment. The duplicate query gets one more condition:
+Keep the hash, and add a condition to the duplicate query on this expression over `url`:
 
 ```sql
-AND coalesce(substring(url from '#.*$'), '') = :fragment
+(CASE WHEN strpos(url, '#') > 0 THEN substr(url, strpos(url, '#')) ELSE '' END) COLLATE "C" = :fragment
 ```
 
-The hash, the lock and the schema do not change. This covers links from 1.0 before the upgrade (CR-4) and during it (CR-40) without any special case.
+The `#` is part of the value, so an empty fragment differs from none (CR-3).
+
+**Migration V5** adds an index on key, hash and this expression. Correctness does not depend on it, but speed does. Apps that put their route in the fragment have one base URL for all pages, so thousands of links can share a hash. Without the index, each create would read all of them while holding the lock.
 
 | Alternative | Why not |
 |---|---|
-| Include the fragment in the hash | Existing rows would need new hashes. 1.0 instances would no longer find 1.1's links and would keep writing old hashes, which breaks CR-39 and CR-40 |
-| Rehash existing rows in a migration | Has the same problems, and would repeat Java's URL normalization in SQL |
-| Add a fragment column | 1.0 would not fill it, so the URL would have to be compared anyway |
-| Add an index that includes the fragment | Faster only when one key has very many fragments of one page. Building it would block 1.0's creates. It can be added later if needed (R-1) |
+| Include the fragment in the hash and recompute old rows | 1.0 keeps writing fragment-free hashes during a deployment, which breaks CR-40. The two versions would also use different locks and could create duplicates (CR-2). All rows with a fragment need rewriting |
+| Add a second hash column | Rows from 1.0 would have none, so the `url` comparison is needed anyway |
+| Compare candidates in Java | Transfers every link with the same base URL |
+| `CREATE INDEX CONCURRENTLY` | Avoids blocking creates, but cannot run in a transaction, needs special Flyway settings and can leave an invalid index. Worth reconsidering for databases much larger than CR-38 assumes |
 
-### Refactor: one component for a link's state
+### Refactor: one rule, in SQL
 
-A new class `LinkLifecycle` in `links` has the only implementation of the rule. `Link.status` is removed.
+`LinkState` holds one SQL expression that turns a row and a time into `ACTIVE`, `EXPIRED` or `DELETED`. Redirects, details and the duplicate check all select it. The duplicate query keeps `NOT custom_alias AND deleted_at IS NULL`, only so that PostgreSQL can use the index.
 
-- The redirect, the details and the duplicate check all call it (CR-6).
-- The duplicate query loses its expiry condition and returns candidates in the same order as today, by id. `LinkService` takes the first active one. The rows are read in small portions and reading stops at the first match, so memory use stays bounded.
-- `deleted_at IS NULL` stays in the query, because the partial index needs it. It only leaves out rows that the component would also reject.
-
-No existing test uses `Link.status` or `LinkRepository` directly, so all tests can pass unedited (CR-7).
+SQL is the better place because the duplicate check filters in the database, and storing a visit must check the state in the same transaction. A rule in Java would need an SQL copy for both.
 
 | Alternative | Why not |
 |---|---|
-| Keep an SQL copy next to the Java rule and test that they agree | Idle expiry makes the rule longer, and two copies would remain |
-| Compute the state in SQL for every caller | The redirect would depend on the database's clock, and the rule would be hard to unit-test |
-| Read only the newest candidate | Wrong if an operator restored an older deleted link, which the operations guide describes (`docs/operations.md:377`) |
+| Rule in Java, with the duplicate check filtering candidates | Transfers all expired links for the same URL, and still needs an SQL copy for storing visits |
+| One class with a Java and an SQL version | Two versions can drift apart, which is the present problem |
+| A database view or function | Changes the rule through migrations, separately from the code that is being deployed |
+
+**One timing difference.** The redirect must take the time before its read instead of after it. If the database is slow, a link that expires during the read, a few seconds at most, may still redirect. The response is correct for the time the request was processed. No existing test calls `Link.status` or builds a `Link`, so CR-7 can hold.
 
 ### Enhancement: idle expiry
 
-**The rule, in `LinkLifecycle`:**
+**State.** With `V` as the latest stored visit, or creation if there is none:
 
-- Idle deadline = later of `created_at` and `last_visited_at`, plus `idle_expiry_days` × 24 hours.
-- Stop time = idle deadline plus grace period, or `expires_at` if that is earlier (CR-17, CR-19).
-- Order: deleted, then expired from the stop time on, then active (CR-22).
+- idle deadline shown to clients: the earlier of `expires_at` and `V + days × 24 hours`
+- stop time: the earlier of `expires_at` and `V + days × 24 hours + grace period`.
 
-**Schema.** V5 adds the two columns to `links`, with a check that the days are 1 to 365. The check is added as `NOT VALID`, which avoids scanning the table and still applies to every new or changed row *(framework)*. V6 adds the column to `idempotency_keys`. They are separate so that neither lock is held while waiting for the other.
+Both are part of `LinkState`. The calculation uses hours, not calendar days, so the session's time zone has no effect. The suggested field name for the deadline is `idleExpiresAt`; the contract stage decides.
 
-**Request.** `idleExpiryDays` keeps its JSON type. A number is judged by value, so `30.0` is 30, and the range is checked before any conversion to an integer. A string, boolean, fraction or out-of-range number is a field error.
+**Migration V6** adds the two `links` columns, a check that the setting is 1 to 365, and the idempotency marker. The check is added as `NOT VALID`: it applies to new rows without scanning old ones, which are all null.
 
-**Idempotency.** The existing hash still covers only the three old fields. The new column holds the request's `idleExpiryDays`, 0 if it had none, or null if 1.0 wrote the record.
+**Storing visits.** The design choices, with reasons:
+
+- **A map, not a queue.** Only the latest visit matters, so many visits to a link need one entry and one update per second.
+- **A separate thread.** The click writer can be busy with retries for many seconds.
+- **Unlimited retries.** Entries are small, and dropping one could expire a link in use (CR-30).
+- **Skipping locked rows.** Instances cannot deadlock, and one locked link does not delay the others. The lock is a "no key update" lock, which does not conflict with inserting clicks.
+- **The 5-second margin.** A visit is stored only if the link would still be active 5 seconds later, and the transaction is limited to 2 seconds. Without the margin, a create could see the link as expired and make a new one just before the visit's commit revives the old one (CR-20, CR-21). CR-17 allows visits in the last moments not to count.
+- **A fixed one-second interval,** separate from the click flush interval. An operator can set that one to an hour, which would exceed the grace period.
+
+**Shutdown.** Spring's default stops components of the same phase one after another, and the visit writer would add a second 30-second drain. Both writers will therefore drain on their own threads, in the same phase and at the same time. The total stays within the 35-second phase limit (`service/src/main/resources/application.yaml:71`) and the 75 seconds given to the container.
+
+**Grace period.** Accept 1 minute to 30 days. A shorter value would leave little room for write delays and clock differences. A bare number means milliseconds, so `600` is caught as an error. The upper limit keeps date calculations in range.
+
+**Idempotency.** `request_hash` keeps its 1.0 inputs. The marker holds the submitted days, 0 for none, or null if 1.0 wrote the record. 1.1 compares the marker only if it is not null.
+
+- If the setting were added to the hash instead, a 1.0 client that sent the then-ignored field and retried after the upgrade would get 422, against CR-12.
+- **Limit of this approach:** for a record written by 1.0, a retry with a different `idleExpiryDays` gets the original response, not 422, because 1.0 did not record the field. This ends when 1.0's records expire. It is a small exception to CR-11.
+
+**Validating the number.** Check that it is a JSON number, compare it with 1 and 365, and only then check that it is whole. In the other order, an input such as `1e999999999` could use a lot of memory. `30.0` is accepted.
+
+**Metrics** (no labels): visits waiting, age of the oldest waiting visit, visits stored, and visits rejected because the link had stopped or was about to. The age can be compared directly with the grace period (CR-50).
 
 | Alternative | Why not |
 |---|---|
-| Add the field to the hash | A create that sent the field to 1.0 would get 422 when retried on 1.1, which breaks CR-12 |
-| Accept either the old or the new hash | Would miss a real difference when the first request to 1.1 had no `idleExpiryDays`, which breaks CR-11 |
-
-**Storing visits.** `PendingVisits` and `VisitWriter` are in `links`, which owns the table.
-
-- They are independent of the click pipeline, so a full queue, a failed batch or a failing recorder does not matter (CR-29).
-- Memory grows with the number of different idle links visited, not with visits. There is no fixed limit, because dropping a visit could expire a link early.
-- Failed writes are retried until they succeed (CR-30). Nothing is dropped except when a link is no longer active (CR-21) or the shutdown limit is reached.
-- A visit to a link that is already past its idle deadline wakes the writer at once, because little time is left.
-
-| Alternative | Why not |
-|---|---|
-| Update the link during the redirect | The redirect would wait for a write (CR-28) |
-| Update links from the click batches | Dropped clicks would lose visits (CR-29) |
-| Calculate the latest visit from `click_events` | Has the same loss, and adds a second query to every redirect |
-| Keep visits in a separate table | Every redirect would need a join, also for links without idle expiry |
-| Mark links as expired with a scheduled job | The state would be late by up to one run, and the job would be another place that decides |
-
-**Late visits and new duplicates.** The duplicate check locks the rows it reads (`FOR NO KEY UPDATE`), and so does the visit writer. Either the create sees the stored visit, or the writer decides after the create has committed, with a later time, and rejects the visit. The two cannot both succeed, provided the clocks agree (R-4). This lock mode does not conflict with the foreign-key check of click inserts *(framework)*.
-
-**Response.** Both fields are left out, not null, for other links. `expiresAt` is still shown as null.
-
-- `idleExpiryDays`
-- `idleExpiresAt`: the idle deadline, or `expiresAt` if earlier, without the grace period (CR-23)
-
-**Grace period.** One setting, read at startup. It must be positive and at most 365 days. The upper limit prevents date overflow.
-
-**Shutdown.** The visit writer stops after the web server, in the same phase as the click writer (`service/src/main/java/com/example/shortener/analytics/ClickWriter.java:23`). Both must drain in parallel. One after the other could take 60 seconds, which exceeds the 35-second phase limit (`service/src/main/resources/application.yaml:71`) and, together with the web server, the container's 75 seconds (`service/compose.yaml:34`).
-
-**Metrics, without labels:** links with pending visits, visits stored, visits that came too late, and the age of the oldest visit that is not stored. An alert compares the last one with the grace period.
-
-### Encoded slashes
-
-Only documentation changes (CR-41 to CR-43). The 400 is added to the get, delete and redirect operations, and the statistics 400 also allows `malformed-request`.
+| Calculate the latest visit from `click_events` | Clicks may be dropped (CR-29), and each redirect would need another query |
+| Update the link during the redirect | The visitor would wait for a write (CR-28) |
+| Add visits to click batches | They would be lost with a full queue or a failed batch (CR-29) |
+| Move `expires_at` with each visit | Changes the meaning of `expiresAt` (CR-24), and loses the fixed expiry (CR-19) |
+| A separate table for idle state | Smaller updates, but every redirect needs a join and every create a second insert. Reconsider if updates to `links` prove costly in the load test |
+| A scheduled job that marks links as expired | Expiry would depend on the job's timing, and the redirect would need the rule anyway |
 
 ## Risks
 
-- R-1: **Many fragments of one page slow down creates.** All of them share one index entry, so the check reads each row. This mainly affects single-page applications. Mitigation: a test creates a link when the same key already has 10,000 links to other fragments of that URL, and 10,000 expired ones to the same fragment, and checks that it takes at most 200 ms.
-- R-2: **1.0 and 1.1 calculate different hashes or locks**, so duplicates appear during deployment. Mitigation: a test compares the hash and the lock id with values recorded from 1.0.
-- R-3: **A visit at the very end of the grace period is not stored in time.** CR-17 says it restarts the period, but CR-21 forbids reviving the link once the stop time has passed. An outage in those last moments has the same effect, so CR-30 fully holds only for visits made before the idle deadline. Mitigation: waking the writer at once. One test checks that a visit during the grace period is stored well within the normal one-second interval. Another checks that a visit before the deadline survives an outage shorter than the grace period. The operations guide describes the rest.
-- R-4: **An expired link becomes active again**, next to a newer link for the same URL. Mitigation: a test on two instances runs creates and visit writes at the same time around the stop time, and checks that at most one link is active. Clocks that differ can still cause this, which the change request accepts. A redirect that arrives while a visit is being committed at the stop time can also get one 410 before the link works again.
-- R-5: **Frequent updates to `links` slow down redirects.** Until now links were almost never updated. Mitigation: at most one update per link, instance and second, normally. The load test includes idle links and checks the CR-35 limits.
-- R-6: **The migration blocks redirects on 1.0 instances.** Mitigation: a lock timeout of 500 ms with up to 8 attempts, less than the 10-second socket timeout in total. A test holds a lock on `links`, migrates, and checks that reads continue and the migration then succeeds.
-- R-7: **The visit writer stops unnoticed**, and links in use expire. Mitigation: a test makes the store fail with several kinds of error and checks that the writer continues, visits are kept, and the age metric rises and falls.
-- R-8: **One locked or problematic link blocks the others.** Mitigation: locked rows are skipped. A test locks one link and checks that visits to others are stored.
-- R-9: **Visits use too much memory** during a long failure. Mitigation: one entry per link. A test makes 100,000 visits to 10 links while writing fails, and checks that 10 entries exist. The metric shows the number.
-- R-10: **CR-42 may not describe current behaviour.** The firewall settings do not allow encoded backslashes, full stops or null characters (`service/src/main/java/com/example/shortener/security/SecurityConfig.java:76`), so `/a%5Cb` and `/a%2Eb` probably give 400 today, not 404 *(framework)*. Mitigation: a test records the actual result first. The recommendation is to keep that behaviour and document it, because allowing these characters would weaken the protection against path tricks. The change-request owner should confirm.
-- R-11: **Existing responses change by accident.** Mitigation: tests compare the exact field names of create and details for a link without idle expiry, and check that `expiresAt` is still present as null.
-- R-12: **Shutdown takes too long or loses visits.** Mitigation: a test stops the service while both writers have work and one is slow, and checks the total time and the stored visits.
-- R-13: **An unusual number in `idleExpiryDays`**, such as `1e999999999`, uses much processing time or causes a 500. Mitigation: tests with very large, very small, negative and fractional numbers expect a quick 400.
-- R-14: **The two copies of the contract differ.** The automated check reads only the copy. Mitigation: a check in the build or review compares the two files.
+- R-1: Building the V5 index on one million links takes longer than the 10-second socket timeout (`service/src/main/resources/application.yaml:47`), so the upgrade fails. **Mitigation:** V5 contains only the index. A test upgrades a 1.0 database with one million links and one million clicks using default settings, and reports the time (CR-38).
+- R-2: The index is not used because the query's expression differs from it, and creates slow down unnoticed. **Mitigation:** a test creates 10,000 links that differ only in the fragment and checks that the query plan uses `links_dedupe_fragment_idx`.
+- R-3: The refactor changes a result at the exact moment of expiry. **Mitigation:** the existing tests pass unedited (CR-7). A new test checks one microsecond before, at and after the expiry, and that redirect, details and duplicate check agree (CR-6).
+- R-4: Adding columns waits behind a long query and holds up redirects on 1.0. **Mitigation:** V6 sets a 2-second lock timeout, fails cleanly and succeeds at the next start. A test holds a lock, sees startup fail, releases it and starts again.
+- R-5: A visit revives an expired link, so two links for one URL are active. **Mitigation:** the 5-second margin and the state check when storing. Tests store a visit just before the margin, inside it and after the stop time, and check that a link created since then stays the only active one (CR-20, CR-21).
+- R-6: The margin and write interval slightly shorten the outage that CR-30 covers. A link visited just before its deadline survives an outage of the grace period less about 8 seconds. **Mitigation:** document it. A test blocks visit storage for part of the grace period and checks that the link stays active afterwards.
+- R-7: The map of waiting visits grows during a long write failure. It has one entry per idle link visited, not per visit. **Mitigation:** a metric and an alert. A test sends 10,000 visits to one link and finds one entry.
+- R-8: An older visit from another instance moves the deadline back. **Mitigation:** the update applies only to newer visits. A test runs two instances and stores visits in reverse order (CR-16, CR-34).
+- R-9: The two writers drain one after the other and shutdown exceeds its limit. **Mitigation:** a test makes both stores hang and checks that shutdown ends within one drain limit plus a small allowance (CR-31).
+- R-10: Idempotent retries break across versions. **Mitigation:** tests use records with hashes produced by 1.0, with and without the then-ignored field, and cover every marker value (CR-11, CR-12).
+- R-11: Frequent updates to `links` slow redirects. Each instance updates a link at most once a second. **Mitigation:** the load test compares p95 and p99 before and after, with idle links (CR-35, CR-47).
+- R-12: Unusual numbers in `idleExpiryDays` cause a 500, or are rounded and accepted. The JSON parser may turn decimals into floating-point values. **Mitigation:** tests for `0`, `366`, `1.5`, `30.0`, `1e999999999`, `365.00000000000000001`, `"30"`, `true`, `[]` and `null` (CR-9, CR-10).
+- R-13: Version 1.0 does not start on the upgraded database because Flyway finds unknown migrations. By default it should ignore newer ones, and the baseline does not change that setting. **Mitigation:** start the released 1.0 build against an upgraded database and run its main journey (CR-39).
+- R-14: The visit writer stops and links in use expire. **Mitigation:** the thread catches and logs failures, and the oldest-visit metric shows a stall. A test makes the store fail several times and then checks that visits are stored.
 
 ## Rollback
 
-There are no down migrations (`docs/operations.md:181`), so each step must be safe to undo by deploying the old version.
+There are no down migrations (`docs/operations.md:181`). V5 and V6 only add objects that 1.0 does not use, so **going back means deploying 1.0 and leaving the schema as it is.** This depends on R-13, which must be tested before the release. Back up before upgrading.
 
-| Step | How to go back | What remains |
+| After | How to go back | Effect |
 |---|---|---|
-| Bug fix | Deploy 1.0. No migration | Links with different fragments keep working. The bug returns for new requests |
-| Refactor | Deploy the previous build. No migration | Nothing |
-| Migrations V5 and V6 | Leave them in place. 1.0 ignores the new columns | Three unused columns |
-| Migration fails | Each one is a single transaction, so nothing is half applied *(framework)*. 1.0 instances keep running. Fix the cause and start 1.1 again | Nothing |
-| Enhancement | Deploy 1.0, or a 1.1 build without the enhancement | See below |
+| **Bug fix** (V5) | Deploy 1.0 | The bug returns. Links created by 1.1 keep working. For a base URL with several links, 1.0 returns the oldest |
+| **Refactor** (no migration) | Deploy the previous build | None |
+| **Enhancement** (V6) | Deploy 1.0, or the refactor build | Idle links stop expiring, and idled-out links **work again**. `idleExpiryDays` is ignored. Visits are not recorded |
+| **A failed migration** | Nothing to undo | Each runs in a transaction. The new instance exits, and 1.0 keeps running |
 
-**Effects of going back after idle links exist:**
-
-- Idle links never expire through lack of use. Those that had expired redirect again, possibly next to a newer link for the same URL.
-- Visits are not recorded, although clicks still are.
-- Fixed expiry and deletion work as before.
-
-**Before deploying 1.1 again,** bring the visits up to date. Otherwise, links that were used in the meantime can expire at once. Stop idle links from being judged on old data by running this before the first 1.1 instance starts, and again when the last 1.0 instance has stopped:
+**Upgrading again after a rollback.** Visits made under 1.0 were not stored as visits, so used idle links could expire at once. While 1.0 is still running, just before the upgrade, restore them from the recorded clicks:
 
 ```sql
-UPDATE links l SET last_visited_at = GREATEST(l.last_visited_at, c.latest)
+UPDATE links l SET last_visited_at = c.latest
 FROM (SELECT link_id, max(clicked_at) AS latest FROM click_events GROUP BY link_id) c
-WHERE c.link_id = l.id AND l.idle_expiry_days IS NOT NULL;
+WHERE c.link_id = l.id AND l.idle_expiry_days IS NOT NULL
+  AND c.latest > COALESCE(l.last_visited_at, l.created_at);
 ```
 
-It uses stored clicks, so dropped ones are missing. It can also make expired links active again.
+Dropped clicks are missing from this. The statement may also need a longer time on a large click table, so run it from a database prompt.
 
-**Do not drop the columns** to go back. That would lose the idle settings, and it needs a new migration. Do not edit Flyway's history. Restoring a backup is the last resort, because it loses newer links.
+**Removing the schema changes** is not needed. The unused index costs a little on each create. If it causes trouble, drop it by hand; the service still works, and a later migration must then recreate it.
 
 ## Task breakdown
 
 ### Bugfix
 
-- T-1: Record 1.0's behaviour as fixed test data: URL hashes, lock ids, idempotency hashes, and a populated V4 database with links, clicks and idempotency records. Include a create that sent `idleExpiryDays` to 1.0. Covers the basis for CR-4, CR-5, CR-12 and CR-45. No dependencies.
-- T-2: Run the redirect load test on the released version and record p95 and p99. Covers the "before" part of CR-47. No dependencies.
-- T-3: Add the regression test for the reported bug and show that it fails on the released code. Covers CR-44. No dependencies.
-- T-4: Return the fragment from `UrlPolicy` and compare it in the duplicate query. Update `CreateLinkTest.returnsDuplicate` and `UrlPolicyTest.normalizes`. Test case, percent-encoding, an empty fragment and concurrent creates. Covers CR-1 to CR-4 and R-2; depends on T-1, T-3.
-- T-5: Test the duplicate check with 10,000 fragments of one page. Covers R-1; depends on T-4.
+- T-1: Add a regression test, named after the reported bug, that fails on the released code. Covers CR-44. No dependencies.
+- T-2: Return the fragment from `UrlPolicy`, compare it in the duplicate query, and update `CreateLinkTest.returnsDuplicate` and the wording and cases of `UrlPolicyTest.normalizes`. Covers CR-1 to CR-3; depends on T-1.
+- T-3: Add migration V5 and the query-plan test. Covers CR-1, CR-37, R-2; depends on T-2.
+- T-4: Add a test that fills a database at V4 as 1.0 would, upgrades it, and checks links, clicks and fragments. Include links inserted in 1.0's way after the upgrade. Covers CR-4, CR-5, CR-40, CR-45; depends on T-3.
 
 ### Refactor
 
-- T-6: Add `LinkLifecycle`, use it in the redirect, the details and the duplicate check, and remove `Link.status` and the expiry condition in SQL. Edit no existing test. Repeat T-5 with 10,000 expired links. Covers CR-6, CR-7 and R-1; depends on T-4, T-5.
+- T-5: Introduce `LinkState` and use it for redirects, details and the duplicate check. Remove `Link.status(now)`. Edit no existing test. Covers CR-6, CR-7; depends on T-4.
+- T-6: Add tests for the expiry boundary and for agreement between the three uses. Covers CR-6, R-3; depends on T-5.
+- T-7: Run the load test on this build and keep the "before" figures. Covers CR-47; depends on T-6.
 
 ### Enhancement
 
-- T-7: Add migrations V5 and V6 with a short lock timeout and retries. Test them against a held lock. Covers CR-37 to CR-39 and R-6; depends on T-6.
-- T-8: Add and validate the grace-period setting, and update `TestProperties`. Covers CR-18; depends on T-6.
-- T-9: Add the idle rule to `LinkLifecycle`, with unit tests at each boundary. Covers CR-14, CR-17, CR-19, CR-20, CR-22; depends on T-7, T-8.
-- T-10: Accept, validate and store `idleExpiryDays`, with and without an alias and for duplicates. Covers CR-8 to CR-10, CR-13 and R-13; depends on T-7, T-9.
-- T-11: Compare `idleExpiryDays` for idempotent retries, including records from 1.0. Covers CR-11, CR-12; depends on T-1, T-10.
-- T-12: Add the two response fields and use the shared state in the details. Covers CR-23 to CR-27 and R-11; depends on T-10.
-- T-13: Add `PendingVisits` and record visits in the redirect, separately from clicks. Covers CR-15, CR-28, CR-29, CR-36 and R-9; depends on T-9.
-- T-14: Add `VisitWriter`, row locking in the duplicate check, retries and metrics. Covers CR-16, CR-21, CR-30, CR-32 to CR-34, R-3, R-4, R-7, R-8; depends on T-13.
-- T-15: Drain visits and clicks in parallel at shutdown. Covers CR-31 and R-12; depends on T-14.
-- T-16: Update the generated API document and both copies of the contract: the fragment rule, idle expiry, 400 responses and version. Covers CR-43, CR-48 and R-14; depends on T-12, T-17.
+- T-8: Add migration V6 and the lock-timeout test. Covers CR-10, CR-37, R-4; depends on T-5.
+- T-9: Add the grace-period setting with validation, and update `TestProperties`. Covers CR-18; depends on T-5.
+- T-10: Extend `LinkState` with the idle deadline, stop time and grace period. Covers CR-14, CR-17, CR-19, CR-20, CR-22, CR-25; depends on T-8, T-9.
+- T-11: Accept, validate and store `idleExpiryDays`. Covers CR-8 to CR-10, CR-13, R-12; depends on T-10.
+- T-12: Add the idempotency marker. Covers CR-11, CR-12, R-10; depends on T-8, T-11.
+- T-13: Add the response fields. Covers CR-23, CR-24, CR-26, CR-27; depends on T-10, T-11.
+- T-14: Add `VisitTracker`, and record visits in the redirect before clicks. Covers CR-15, CR-28, CR-29, CR-36; depends on T-10.
+- T-15: Add `VisitWriter` with the margin, retries and metrics. Covers CR-16, CR-17, CR-21, CR-30, CR-32 to CR-34; depends on T-14.
+- T-16: Drain clicks and visits in parallel at shutdown. Covers CR-31, R-9; depends on T-15.
+- T-17: Update the contract, its test copy and the annotations, including the 400 responses and the `OpenApiExportTest` check for the new field's type. Covers CR-43, CR-48; depends on T-13.
 
 ### Verification
 
-- T-17: Record the current responses for encoded slashes and other blocked characters on all operations with a code, and get a decision on R-10. Covers CR-41, CR-42 and R-10. No dependencies, and best done early.
-- T-18: Upgrade the database from T-1 by starting 1.1, and check links, clicks, duplicates and retries. Covers CR-4, CR-5, CR-10, CR-12, CR-37, CR-45; depends on T-11, T-14.
-- T-19: Upgrade a database with one million links and one million clicks at default settings. Covers CR-38; depends on T-7.
-- T-20: Run the released 1.0 next to 1.1 on the upgraded database. Check creates, redirects, details, deletions, statistics, retries and a restart of 1.0. Then roll back to 1.0 and forward again. Covers CR-39, CR-40 and the rollback steps; depends on T-15.
-- T-21: Run the load tests with idle links included, and report the figures next to those from T-2. Covers CR-35, CR-47 and R-5; depends on T-2, T-15.
-- T-22: Add new threats and mitigations to the threat model, extend `TraceabilityTest` to CR and new M ids, and run `mvn verify`. Covers CR-46; depends on T-16, T-18.
+- T-18: Test idle expiry with two instances: visits out of order, blocked storage, a crash, and a visit competing with a new create. Covers CR-16, CR-20, CR-21, CR-30, CR-32, CR-34; depends on T-16.
+- T-19: Test the paths that the firewall rejects, and malformed codes that it accepts, on every operation with a code. Covers CR-41, CR-42; depends on T-17.
+- T-20: Extend the upgrade test with idempotency records, the idle columns, and one million links and clicks. Covers CR-10, CR-12, CR-38, CR-45, R-1; depends on T-4, T-12.
+- T-21: Run the released 1.0 build beside 1.1 on an upgraded database, then roll back to it. If `mvn verify` cannot include the 1.0 build, record this as a manual check, and run 1.0's SQL statements in an automated test. Covers CR-39, CR-40, R-13; depends on T-16, T-20.
+- T-22: Run the load test with idle links and report the before and after figures. Covers CR-35, CR-47, R-11; depends on T-7, T-16.
+- T-23: Extend `TraceabilityTest` to the CR ids and any new mitigations, and run `mvn verify`. Covers CR-46; depends on T-18 to T-20.
 
 ### Docs
 
-- T-23: Update both READMEs: the fragment rule, idle expiry, the setting, a deadline that can be in the past, and the 400 and 404 rules. Run the examples against `docker compose up`. Covers CR-43, CR-49; depends on T-16.
-- T-24: Update the operations guide: early expiry and how to recognise it, crash losses, choosing and changing the grace period, new metrics, migrations, the order of a rolling upgrade, and the rollback steps with the visit update. Covers CR-50; depends on T-14, T-20.
-- T-25: Update the architecture document, including the differences listed under Impacted components. Depends on T-15.
+- T-24: Update both READMEs with the fragment rule, idle expiry, the setting and the 400 and 404 rules, and run the examples against `docker compose up`. Covers CR-43, CR-49; depends on T-17.
+- T-25: Update the operations guide with early expiry, crash losses, the grace period, new metrics and alerts, V5 and V6, the upgrade order and rollback. Covers CR-50; depends on T-21, T-22.
+- T-26: Update the architecture document, including the differences listed above, and set the version to 1.1.0 wherever it is written. Depends on T-23.
