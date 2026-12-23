@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import com.example.shortener.IntegrationTest;
 import java.net.http.HttpResponse;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
@@ -69,7 +70,7 @@ class FragmentDuplicateTest extends IntegrationTest {
                 .param("owner", owner)
                 .param("hash", hash)
                 .param("fragment", "#/route/9999")
-                .param("now", LinkRepository.utc(Instant.now()))
+                .params(LinkState.at(Instant.now(), Duration.ofMinutes(10)))
                 .query(String.class).list();
 
         assertThat(plan).anyMatch(line -> line.contains("links_dedupe_fragment_idx"));

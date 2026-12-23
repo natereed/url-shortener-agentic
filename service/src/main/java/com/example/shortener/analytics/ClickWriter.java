@@ -1,13 +1,12 @@
 package com.example.shortener.analytics;
 
 import com.example.shortener.analytics.ClickMetrics.DropReason;
+import com.example.shortener.config.BackgroundWriter;
 import com.example.shortener.config.ShortenerProperties;
 import java.time.Duration;
 import java.util.List;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.boot.web.server.context.WebServerApplicationContext;
-import org.springframework.context.SmartLifecycle;
 import org.springframework.stereotype.Component;
 
 /**
@@ -15,12 +14,9 @@ import org.springframework.stereotype.Component;
  * after the web server, and first writes what is left in the queue, up to a time limit.
  */
 @Component
-class ClickWriter implements SmartLifecycle {
+class ClickWriter implements BackgroundWriter {
 
     private static final Logger log = LoggerFactory.getLogger(ClickWriter.class);
-
-    /** Higher phases stop first, so no request can add a click once the writer stops. */
-    static final int PHASE = WebServerApplicationContext.START_STOP_LIFECYCLE_PHASE - 1024;
 
     private final ClickQueue queue;
     private final ClickStore store;
@@ -33,11 +29,6 @@ class ClickWriter implements SmartLifecycle {
         this.store = store;
         this.metrics = metrics;
         this.settings = properties.clicks();
-    }
-
-    @Override
-    public int getPhase() {
-        return PHASE;
     }
 
     @Override

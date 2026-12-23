@@ -58,10 +58,12 @@ class LinkController {
 
             **Duplicates.** If the request has no `alias` and the same API key already has an active link without an \
             alias for the same normalized URL, that link is returned with 200 and nothing is created. Its expiry is \
-            unchanged, even if the request has a different `expiresAt`.
+            unchanged, even if the request has a different `expiresAt` or `idleExpiryDays`, or omits them. Links of \
+            other keys, links with an alias, and expired or deleted links never match.
 
-            For this comparison only, the scheme and host are lower-cased, a default port is removed and the fragment \
-            is removed. The path and query are compared unchanged.
+            For this comparison only, the scheme and host are lower-cased and a default port is removed. The path, \
+            query and fragment are compared unchanged, so URLs that differ only in their fragment get different \
+            links. An empty fragment (`#` at the end) differs from no fragment.
 
             **Safe retries.** Send an `Idempotency-Key` to retry without creating a second link.""",
             requestBody = @io.swagger.v3.oas.annotations.parameters.RequestBody(required = true,
@@ -113,8 +115,12 @@ class LinkController {
     @GetMapping(path = "/{code}", produces = APPLICATION_JSON_VALUE)
     @Operation(operationId = "getLink", summary = "Get a link's details", description = """
             Returns the link to its owner. Expired and deleted links remain readable, and `status` shows which state \
-            the link is in.""")
+            the link is in.
+
+            For a link with idle expiry, the response also shows `idleExpiryDays` and `idleExpiresAt`. A visit \
+            normally appears in `idleExpiresAt` within 5 seconds. Reading the details does not count as a visit.""")
     @ApiResponse(responseCode = "200", description = "The link's details.")
+    @ApiResponse(responseCode = "400", ref = OpenApiConfig.RESPONSES + "MalformedPath")
     @ApiResponse(responseCode = "401", ref = OpenApiConfig.RESPONSES + "Unauthorized")
     @ApiResponse(responseCode = "404", ref = OpenApiConfig.RESPONSES + "ManagedLinkNotFound")
     @ApiResponse(responseCode = "406", ref = OpenApiConfig.RESPONSES + "NotAcceptable")
@@ -135,6 +141,7 @@ class LinkController {
             Deleting a link that is already deleted also returns 204 and keeps the original deletion time.""")
     @ApiResponse(responseCode = "204", description = "The link is deleted. The response has no body.",
             content = @Content)
+    @ApiResponse(responseCode = "400", ref = OpenApiConfig.RESPONSES + "MalformedPath")
     @ApiResponse(responseCode = "401", ref = OpenApiConfig.RESPONSES + "Unauthorized")
     @ApiResponse(responseCode = "404", ref = OpenApiConfig.RESPONSES + "ManagedLinkNotFound")
     @ApiResponse(responseCode = "429", ref = OpenApiConfig.RESPONSES + "TooManyRequests")

@@ -24,7 +24,9 @@ class ReleasedDatabaseUpgradeTest extends IntegrationTest {
     private static final String DUMP = "/tmp/database-1.0.0.sql";
 
     // Limited to the released rows, because the tests add others.
-    private static final String LINKS = "SELECT * FROM links WHERE id <= 9 ORDER BY id";
+    private static final String LINKS = """
+            SELECT id, code, api_key_id, url, normalized_url_hash, custom_alias, created_at, expires_at, deleted_at
+            FROM links WHERE id <= 9 ORDER BY id""";
     private static final String CLICKS = "SELECT * FROM click_events WHERE id <= 5 ORDER BY id";
 
     private static List<Map<String, Object>> linksBefore;
@@ -51,14 +53,18 @@ class ReleasedDatabaseUpgradeTest extends IntegrationTest {
     }
 
     @Test
-    @DisplayName("CR-5, CR-37, CR-45: the upgrade changes no link or click, and links work as before")
+    @DisplayName("CR-5, CR-10, CR-37, CR-45: the upgrade changes no link or click, and links work as before")
     void keepsExistingData() {
         assertThat(linksBefore).hasSize(9);
         assertThat(clicksBefore).hasSize(5);
         assertThat(jdbc.sql(LINKS).query().listOfRows()).usingRecursiveComparison().isEqualTo(linksBefore);
         assertThat(jdbc.sql(CLICKS).query().listOfRows()).usingRecursiveComparison().isEqualTo(clicksBefore);
         assertThat(jdbc.sql("SELECT version FROM flyway_schema_history WHERE success ORDER BY installed_rank")
-                .query(String.class).list()).startsWith("1", "2", "3", "4", "5");
+                .query(String.class).list()).startsWith("1", "2", "3", "4", "5", "6");
+        assertThat(jdbc.sql("""
+                        SELECT count(*) FROM links
+                        WHERE id <= 9 AND idle_expiry_days IS NULL AND last_visited_at IS NULL""")
+                .query(Long.class).single()).as("links without idle expiry").isEqualTo(9);
 
         assertThat(get("/1000").headers().firstValue("Location")).contains("https://docs.example/guide#install");
         assertThat(get("/released-alias").headers().firstValue("Location")).contains("https://docs.example/aliased#a");
@@ -129,5 +135,12 @@ class ReleasedDatabaseUpgradeTest extends IntegrationTest {
                 "SELECT response_body FROM idempotency_keys WHERE idempotency_key = 'mixed-up'")
                 .query(String.class).single());
         assertThat(json(replay).get("code").stringValue()).isEqualTo("1000");
+
+        // 1.0 ignored idleExpiryDays and did not record it, so it cannot count as a different body.
+        HttpResponse<String> ignoredField = create(ALICE,
+                "{\"url\":\"https://docs.example/guide#troubleshooting\",\"idleExpiryDays\":\"x\"}",
+                "Idempotency-Key", "mixed-up");
+        assertThat(ignoredField.statusCode()).isEqualTo(200);
+        assertThat(ignoredField.body()).isEqualTo(replay.body());
     }
 }

@@ -43,7 +43,7 @@ public class OpenApiConfig {
     @Bean
     OpenAPI openApi(ShortenerProperties properties) {
         return new OpenAPI()
-                .info(new Info().title("URL Shortener API").version("1.0.0")
+                .info(new Info().title("URL Shortener API").version("1.1.0")
                         .summary("Create short links, redirect visitors and report click analytics.")
                         .description("""
                                 Management operations live under `/api/v1` and require an API key in the `X-API-Key` \
@@ -54,7 +54,17 @@ public class OpenApiConfig {
                                 to act on.
 
                                 Codes are sequential and can be enumerated, so a short link must not be relied on to \
-                                keep its destination secret."""))
+                                keep its destination secret.
+
+                                **Idle expiry.** A link created with `idleExpiryDays` expires when it has not been \
+                                visited for that many periods of 24 hours. A visit is a `GET /{code}` request that \
+                                is answered with 302. Each visit restarts the period, but never extends the link \
+                                past its `expiresAt`. Once expired, a link is not revived by later visits.
+
+                                The link keeps working for a short grace period after its idle deadline, 10 minutes \
+                                by default, so that visits still being stored are not missed. A visit in the last \
+                                moments of the grace period may not count. The grace period does not apply to \
+                                `expiresAt`."""))
                 // Set explicitly, because springdoc would otherwise use the request's Host header.
                 .addServersItem(new Server().url(properties.publicBaseUrl()))
                 .addTagsItem(new Tag().name("Links")
@@ -111,8 +121,16 @@ public class OpenApiConfig {
                         + "invalid (`validation-error`).",
                 new JsonSchema().oneOf(List.of(ref("ValidationProblem"), ref("MalformedRequestProblem")))));
         components.addResponses("InvalidPeriod", response(
-                "A date is malformed, `from` is later than `to`, or the period is longer than 366 days.",
-                ref("ValidationProblem")));
+                "A date is malformed, `from` is later than `to`, or the period is longer than 366 days "
+                        + "(`validation-error`), or the path is rejected before the code is looked at, for example "
+                        + "because it contains an encoded slash, `%2F` (`malformed-request`). See the `code` "
+                        + "parameter. A path is rejected before the API key is checked.",
+                new JsonSchema().oneOf(List.of(ref("ValidationProblem"), ref("MalformedRequestProblem")))));
+        components.addResponses("MalformedPath", response(
+                "The path is rejected before the code is looked at, for example because it contains an encoded slash "
+                        + "(`%2F`). See the `code` parameter. On management operations, this happens before the API "
+                        + "key is checked.",
+                ref("MalformedRequestProblem")));
         components.addResponses("Conflict", problem(
                 "Either the alias is already the code of a link (`alias-taken`), or a request with the same "
                         + "`Idempotency-Key` is still being processed (`idempotency-in-progress`)."));
@@ -123,8 +141,10 @@ public class OpenApiConfig {
                 "The code does not exist, or the link belongs to another API key. The two cases cannot be told "
                         + "apart from the response."));
         components.addResponses("LinkNotFound", problem(
-                "No link has this code. This includes values that do not have the shape of a code."));
-        components.addResponses("LinkGone", problem("The link has expired or was deleted."));
+                "No link has this code. This includes values that do not have the shape of a code, unless the "
+                        + "path itself is rejected with 400."));
+        components.addResponses("LinkGone", problem(
+                "The link has expired, at its `expiresAt` or through lack of use, or was deleted."));
         components.addResponses("NotAcceptable", problem(
                 "The request's `Accept` header does not allow `application/json`."));
         components.addResponses("ContentTooLarge", problem("The request body is larger than 16 KB."));

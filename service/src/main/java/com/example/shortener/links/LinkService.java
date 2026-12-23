@@ -3,10 +3,12 @@ package com.example.shortener.links;
 import com.example.shortener.codes.AliasPolicy;
 import com.example.shortener.codes.CodeSequence;
 import com.example.shortener.config.ShortenerProperties;
+import com.example.shortener.links.CreateLinkCommand.NumberValue;
 import com.example.shortener.links.CreateLinkCommand.Value;
 import com.example.shortener.links.IdempotencyRepository.StoredResponse;
 import com.example.shortener.links.InvalidRequestException.FieldError;
 import com.example.shortener.links.LinkException.Reason;
+import java.math.BigDecimal;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -39,12 +41,21 @@ public class LinkService {
     private static final int CREATED = 201;
     private static final int EXISTING = 200;
 
+    private static final BigDecimal MIN_IDLE_DAYS = BigDecimal.ONE;
+    private static final BigDecimal MAX_IDLE_DAYS = BigDecimal.valueOf(365);
+
+    /** Stored with idempotent responses, so it must not change. */
+    private static final int NO_IDLE_EXPIRY = 0;
+    /** Never stored, so it equals no stored value. */
+    private static final int INVALID_IDLE_EXPIRY = -1;
+
     /** RFC 3339 with a four-digit year, so that every accepted time also fits the database. */
     private static final Pattern DATE_TIME = Pattern.compile(
             "\\d{4}-\\d{2}-\\d{2}[Tt]\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,9})?([Zz]|[+-]\\d{2}:\\d{2})");
 
     private final LinkRepository links;
     private final IdempotencyRepository idempotency;
+    private final VisitTracker visits;
     private final CodeSequence codes;
     private final UrlPolicy urlPolicy;
     private final Clock clock;
@@ -54,10 +65,12 @@ public class LinkService {
     private final Duration defaultExpiry;
     private final Duration idempotencyRetention;
 
-    LinkService(LinkRepository links, IdempotencyRepository idempotency, CodeSequence codes, UrlPolicy urlPolicy,
-            Clock clock, PlatformTransactionManager transactionManager, ShortenerProperties properties) {
+    LinkService(LinkRepository links, IdempotencyRepository idempotency, VisitTracker visits,
+            CodeSequence codes, UrlPolicy urlPolicy, Clock clock, PlatformTransactionManager transactionManager,
+            ShortenerProperties properties) {
         this.links = links;
         this.idempotency = idempotency;
+        this.visits = visits;
         this.codes = codes;
         this.urlPolicy = urlPolicy;
         this.clock = clock;
@@ -74,7 +87,13 @@ public class LinkService {
     public record CreateResponse(int status, String body) {
     }
 
-    private record ValidRequest(String url, UrlPolicy.ValidUrl checkedUrl, String alias, Instant expiresAt) {
+    /** @param submittedIdleDays {@link #NO_IDLE_EXPIRY} or {@link #INVALID_IDLE_EXPIRY} if there is no valid value */
+    private record ValidRequest(String url, UrlPolicy.ValidUrl checkedUrl, String alias, Instant expiresAt,
+            int submittedIdleDays) {
+
+        Integer idleExpiryDays() {
+            return submittedIdleDays == NO_IDLE_EXPIRY ? null : submittedIdleDays;
+        }
     }
 
     private record Outcome(CreateResponse response, Link created) {
@@ -122,7 +141,9 @@ public class LinkService {
             fingerprint = command.fingerprint();
             Optional<StoredResponse> stored = idempotency.find(owner.id(), idempotencyKey, now);
             if (stored.isPresent()) {
-                if (!Arrays.equals(stored.get().requestHash(), fingerprint)) {
+                Integer storedIdleDays = stored.get().idleExpiryDays();
+                if (!Arrays.equals(stored.get().requestHash(), fingerprint)
+                        || (storedIdleDays != null && storedIdleDays != request.submittedIdleDays())) {
                     throw new LinkException(Reason.IDEMPOTENCY_KEY_REUSED);
                 }
                 return new Outcome(new CreateResponse(stored.get().status(), stored.get().body()), null);
@@ -137,7 +158,8 @@ public class LinkService {
         Link existing = null;
         Link created = null;
         if (request.alias() != null) {
-            created = links.insert(owner.id(), request.alias(), true, request.url(), urlHash, now, request.expiresAt())
+            created = links.insert(owner.id(), request.alias(), true, request.url(), urlHash, now,
+                            request.expiresAt(), request.idleExpiryDays())
                     .orElseThrow(() -> new LinkException(Reason.ALIAS_TAKEN));
         } else {
             links.lockDuplicates(owner.id(), urlHash);
@@ -153,7 +175,8 @@ public class LinkService {
                 : new CreateResponse(EXISTING, renderer.apply(existing));
         if (idempotencyKey != null) {
             idempotency.save(owner.id(), idempotencyKey,
-                    new StoredResponse(fingerprint, response.status(), response.body()),
+                    new StoredResponse(
+                            fingerprint, request.submittedIdleDays(), response.status(), response.body()),
                     now.plus(idempotencyRetention));
         }
         return new Outcome(response, created);
@@ -166,7 +189,8 @@ public class LinkService {
     private Link insertWithNextCode(Owner owner, ValidRequest request, byte[] urlHash, Instant now) {
         Optional<Link> link;
         do {
-            link = links.insert(owner.id(), codes.next(), false, request.url(), urlHash, now, request.expiresAt());
+            link = links.insert(owner.id(), codes.next(), false, request.url(), urlHash, now,
+                    request.expiresAt(), request.idleExpiryDays());
         } while (link.isEmpty());
         return link.get();
     }
@@ -174,6 +198,16 @@ public class LinkService {
     /** Finds a link of any owner that a visitor asked for, with its state at the given time. */
     public Optional<Link> findForRedirect(String code, Instant now) {
         return AliasPolicy.isCode(code) ? links.findByCode(code, now) : Optional.empty();
+    }
+
+    /**
+     * Restarts the idle period of a link that was just followed, if it has one. The visit is stored in
+     * the background, so the visitor does not wait for it.
+     */
+    public void recordVisit(Link link, Instant visitedAt) {
+        if (link.idleExpiryDays() != null) {
+            visits.record(link.id(), visitedAt.truncatedTo(ChronoUnit.MICROS));
+        }
     }
 
     /** Finds an owner's link in any state. Another owner's link is reported as not found. */
@@ -232,7 +266,22 @@ public class LinkService {
         if (!command.expiresAt().isAbsent() && isString(command.expiresAt(), "expiresAt", errors)) {
             expiresAt = parseExpiry(command.expiresAt().text(), now, errors);
         }
-        return new ValidRequest(command.url().text(), url, command.alias().text(), expiresAt);
+        return new ValidRequest(command.url().text(), url, command.alias().text(), expiresAt,
+                idleExpiryDays(command.idleExpiryDays(), errors));
+    }
+
+    private static int idleExpiryDays(NumberValue value, List<FieldError> errors) {
+        if (value.isAbsent()) {
+            return NO_IDLE_EXPIRY;
+        }
+        BigDecimal days = value.number();
+        // The range is checked first, because writing out a number such as 1e999999999 would use up the memory.
+        if (value.wrongType() || days.compareTo(MIN_IDLE_DAYS) < 0 || days.compareTo(MAX_IDLE_DAYS) > 0
+                || days.stripTrailingZeros().scale() > 0) {
+            errors.add(new FieldError("idleExpiryDays", "must be a whole number from 1 to 365"));
+            return INVALID_IDLE_EXPIRY;
+        }
+        return days.intValueExact();
     }
 
     private static boolean isString(Value value, String field, List<FieldError> errors) {

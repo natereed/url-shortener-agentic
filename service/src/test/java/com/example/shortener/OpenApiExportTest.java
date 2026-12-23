@@ -20,7 +20,7 @@ import tools.jackson.databind.JsonNode;
 class OpenApiExportTest extends IntegrationTest {
 
     @Test
-    @DisplayName("FR-56, NFR-32: the document covers every operation in the contract")
+    @DisplayName("FR-56, NFR-32, CR-43, CR-48: the document covers every operation in the contract")
     void exportsAndMatchesContract() throws Exception {
         HttpResponse<String> response = get("/v3/api-docs", "Host", "evil.example");
         assertThat(response.statusCode()).isEqualTo(200);
@@ -69,6 +69,15 @@ class OpenApiExportTest extends IntegrationTest {
                     .isEqualTo(members(contract, schema, "properties"));
             assertThat(members(generated, schema, "required")).as(schema)
                     .isEqualTo(members(contract, schema, "required"));
+        }
+        assertThat(generated.at("/info/version")).isEqualTo(contract.at("/info/version"));
+        assertThat(generated.at("/components/schemas/CreateLinkRequest/properties/idleExpiryDays/type"))
+                .extracting(JsonNode::stringValue).containsExactlyInAnyOrder("integer", "null");
+        for (String property : List.of("CreateLinkRequest/properties/idleExpiryDays", "Link/properties/idleExpiryDays")) {
+            for (String limit : List.of("minimum", "maximum")) {
+                String pointer = "/components/schemas/" + property + "/" + limit;
+                assertThat(generated.at(pointer).asInt()).as(pointer).isEqualTo(contract.at(pointer).asInt());
+            }
         }
         for (String type : List.of("alias", "expiresAt")) {
             assertThat(generated.at("/components/schemas/CreateLinkRequest/properties/" + type + "/type"))

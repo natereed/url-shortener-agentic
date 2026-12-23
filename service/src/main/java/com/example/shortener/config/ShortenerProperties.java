@@ -19,6 +19,7 @@ public record ShortenerProperties(
         Duration idempotencyRetention,
         DataSize requestBodyLimit,
         List<String> trustedProxies,
+        IdleExpiry idleExpiry,
         Create create,
         Clicks clicks,
         Stats stats,
@@ -37,7 +38,22 @@ public record ShortenerProperties(
         positive(idempotencyRetention, "idempotency-retention");
         require(requestBodyLimit != null && requestBodyLimit.toBytes() > 0, "request-body-limit must be positive");
         trustedProxies = trustedProxies == null ? List.of() : List.copyOf(trustedProxies);
-        require(create != null && clicks != null && stats != null && rateLimit != null && database != null, "shortener configuration is incomplete");
+        // An empty value leaves out the whole group. This way its own check names the setting.
+        idleExpiry = idleExpiry == null ? new IdleExpiry(null) : idleExpiry;
+        require(create != null && clicks != null && stats != null && rateLimit != null && database != null,
+                "shortener configuration is incomplete");
+    }
+
+    /** @param gracePeriod how long a link still works after its idle deadline, while visits are being stored */
+    public record IdleExpiry(Duration gracePeriod) {
+        private static final Duration MIN = Duration.ofMinutes(1);
+        private static final Duration MAX = Duration.ofDays(30);
+
+        public IdleExpiry {
+            require(gracePeriod != null && gracePeriod.compareTo(MIN) >= 0 && gracePeriod.compareTo(MAX) <= 0,
+                    "idle-expiry.grace-period (SHORTENER_IDLE_EXPIRY_GRACE_PERIOD) must be from 1 minute to 30 days, "
+                            + "with a unit, such as 10m");
+        }
     }
 
     public record Create(Duration transactionTimeout, int maxConcurrent) {
@@ -47,7 +63,7 @@ public record ShortenerProperties(
         }
     }
 
-    /** @param drainLimit how long shutdown waits for queued clicks to be written */
+    /** @param drainLimit how long shutdown waits for queued clicks, and for visits, to be written */
     public record Clicks(int queueCapacity, int batchSize, Duration flushInterval, int insertAttempts,
             Duration retryDelay, Duration drainLimit) {
         public Clicks {

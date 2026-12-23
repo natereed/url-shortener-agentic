@@ -1,6 +1,7 @@
 package com.example.shortener.api;
 
 import com.example.shortener.links.Link;
+import com.fasterxml.jackson.annotation.JsonInclude;
 import io.swagger.v3.oas.annotations.media.Schema;
 import io.swagger.v3.oas.annotations.media.Schema.RequiredMode;
 import java.time.Instant;
@@ -29,11 +30,30 @@ record LinkResponse(
 
         @Schema(types = {"string", "null"}, requiredMode = RequiredMode.REQUIRED, format = "date-time",
                 example = "2030-04-01T00:00:00Z",
-                description = "When the link expires, in UTC, or `null` if it never expires.")
-        Instant expiresAt) {
+                description = "The link's fixed expiry, in UTC, or `null` if it has none. Visits never change it. A "
+                        + "link with idle expiry can expire earlier; see `idleExpiresAt`.")
+        Instant expiresAt,
+
+        @JsonInclude(JsonInclude.Include.NON_NULL)
+        @Schema(requiredMode = RequiredMode.NOT_REQUIRED, minimum = "1", maximum = "365", example = "30",
+                description = "The number of 24-hour periods without a visit after which the link expires. Present "
+                        + "only if the link has idle expiry.")
+        Integer idleExpiryDays,
+
+        @JsonInclude(JsonInclude.Include.NON_NULL)
+        @Schema(requiredMode = RequiredMode.NOT_REQUIRED, format = "date-time",
+                example = "2030-02-14T09:30:00.123456Z",
+                description = """
+                        When the link will expire if it is not visited again, in UTC. This is the latest visit, or \
+                        the creation time if there is none, plus `idleExpiryDays` periods of 24 hours, or \
+                        `expiresAt` if that is earlier. Present only if the link has idle expiry.
+
+                        The grace period is not included, so this time can be slightly in the past while the link is \
+                        still active.""")
+        Instant idleExpiresAt) {
 
     static LinkResponse of(Link link, String publicBaseUrl) {
         return new LinkResponse(link.code(), publicBaseUrl + "/" + link.code(), link.url(),
-                link.createdAt(), link.expiresAt());
+                link.createdAt(), link.expiresAt(), link.idleExpiryDays(), link.idleExpiresAt());
     }
 }

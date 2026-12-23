@@ -67,7 +67,10 @@ class RedirectController {
             Each 302 records one click, unless the click queue is full. Other responses record none. Requests are \
             rate-limited per client IP, and those ending in 404 or 410 count towards the limit.
 
-            `HEAD` returns the same status and headers but records no click.""")
+            If the link has idle expiry, each 302 also restarts its idle period, even if the click is not recorded. \
+            Other responses do not.
+
+            `HEAD` returns the same status and headers but records no click and does not restart the idle period.""")
     @ApiResponse(responseCode = "302", description = "The link is active. The response has no body.",
             content = @Content,
             headers = {
@@ -80,6 +83,7 @@ class RedirectController {
                                 + "effect immediately.",
                         schema = @Schema(type = "string", _const = "no-store"))
             })
+    @ApiResponse(responseCode = "400", ref = OpenApiConfig.RESPONSES + "MalformedPath")
     @ApiResponse(responseCode = "404", ref = OpenApiConfig.RESPONSES + "LinkNotFound")
     @ApiResponse(responseCode = "410", ref = OpenApiConfig.RESPONSES + "LinkGone")
     @ApiResponse(responseCode = "429", ref = OpenApiConfig.RESPONSES + "TooManyRequests")
@@ -99,6 +103,8 @@ class RedirectController {
         }
         redirected.increment();
         if (request.getMethod().equals("GET")) {
+            // First, and apart from the click, because a click may be dropped but a visit must count.
+            links.recordVisit(link, now);
             recordClick(link, now, request);
         }
         return ResponseEntity.status(HttpStatus.FOUND)

@@ -13,7 +13,10 @@ import java.lang.annotation.Target;
 @Retention(RetentionPolicy.RUNTIME)
 @Parameter(name = "code", in = ParameterIn.PATH, required = true, example = "spring-sale",
         description = "The link's code, which is case-sensitive. A value that does not match the pattern cannot be a "
-                + "code and gets 404, not 400.",
+                + "code and gets 404.\n\n"
+                + "The exception is a path that the service rejects as unsafe or malformed before it looks at the "
+                + "code. It gets 400 (`malformed-request`). This includes any path with an encoded slash (`%2F`), "
+                + "backslash (`%5C`), full stop (`%2E`) or null character (`%00`).",
         schema = @Schema(type = "string", minLength = 3, maxLength = 32, pattern = OpenApiConfig.CODE_PATTERN))
 public @interface CodeParameter {
 }

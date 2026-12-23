@@ -14,8 +14,9 @@ record LinkDetailsResponse(
                 description = """
                         The link's state when the response was produced:
 
-                        - `active`: it redirects.
-                        - `expired`: its `expiresAt` has been reached.
+                        - `active`: it redirects. This includes the grace period after `idleExpiresAt`.
+                        - `expired`: its `expiresAt` has been reached, or it has idle expiry and was not visited \
+                        before its idle deadline and the grace period had passed.
                         - `deleted`: its owner deleted it. This takes precedence over `expired`.""")
         String status) {
 
