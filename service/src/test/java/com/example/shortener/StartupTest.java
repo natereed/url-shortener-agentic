@@ -163,7 +163,7 @@ class StartupTest {
     }
 
     @Test
-    @DisplayName("CR-37: V6 gives up on a busy table without changing anything, and succeeds at the next start")
+    @DisplayName("CR-37, R-4: V6 gives up on a busy table without changing anything, and succeeds at the next start")
     void migrationDoesNotQueueBehindLongQueries() throws Exception {
         createDatabase("busy");
         Map<String, String> settings = settings("busy");

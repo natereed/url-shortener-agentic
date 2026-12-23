@@ -56,7 +56,7 @@ class VisitWriterTest {
     }
 
     @Test
-    @DisplayName("CR-15, CR-16: 10,000 visits to a link wait as one entry, which is the latest visit")
+    @DisplayName("CR-15, CR-16, R-7: 10,000 visits to a link wait as one entry, which is the latest visit")
     void keepsLatest() {
         create(LONG, this::storeAll);
         for (int i = 0; i < 10_000; i++) {
@@ -143,7 +143,7 @@ class VisitWriterTest {
     }
 
     @Test
-    @DisplayName("CR-30: the thread survives a failure and stores the visits in a later round")
+    @DisplayName("CR-30, R-14: the thread survives a failure and stores the visits in a later round")
     void threadSurvivesFailure() throws Exception {
         CountDownLatch attempts = new CountDownLatch(2);
         create(LONG, visits -> {

@@ -126,7 +126,7 @@ class ReleasedDatabaseUpgradeTest extends IntegrationTest {
     }
 
     @Test
-    @DisplayName("CR-12, CR-45: a retry of a create that 1.0 completed still replays its response")
+    @DisplayName("CR-12, CR-45, R-10: a retry of a create that 1.0 completed still replays its response")
     void replaysReleasedResponse() {
         HttpResponse<String> replay = create(ALICE, "{\"url\":\"https://docs.example/guide#troubleshooting\"}",
                 "Idempotency-Key", "mixed-up");
@@ -142,5 +142,37 @@ class ReleasedDatabaseUpgradeTest extends IntegrationTest {
                 "Idempotency-Key", "mixed-up");
         assertThat(ignoredField.statusCode()).isEqualTo(200);
         assertThat(ignoredField.body()).isEqualTo(replay.body());
+    }
+
+    @Test
+    @DisplayName("CR-12, CR-39, R-10: a create completed by a 1.0 instance replays, also if its key had expired on 1.1")
+    void replaysAfterReleasedInstanceReusedExpiredKey() {
+        String key = "reused-after-expiry";
+        assertThat(create(ALICE, "{\"url\":\"https://docs.example/first\",\"idleExpiryDays\":30}",
+                "Idempotency-Key", key).statusCode()).isEqualTo(201);
+        // As if it had been stored a retention period ago.
+        assertThat(jdbc.sql("""
+                        UPDATE idempotency_keys
+                        SET expires_at = now() - interval '1 second',
+                            idle_expiry_days_valid_for = now() - interval '1 second'
+                        WHERE idempotency_key = :key AND idle_expiry_days = 30 AND idle_expiry_days_valid_for = expires_at
+                        """).param("key", key).update()).isEqualTo(1);
+        // The statement of version 1.0.0, for a create of https://docs.example/guide#troubleshooting without idle expiry.
+        jdbc.sql("""
+                        INSERT INTO idempotency_keys
+                            (api_key_id, idempotency_key, request_hash, response_status, response_body, expires_at)
+                        SELECT api_key_id, :key, request_hash, response_status, response_body, expires_at
+                          FROM idempotency_keys WHERE idempotency_key = 'mixed-up'
+                        ON CONFLICT (api_key_id, idempotency_key) DO UPDATE SET
+                            request_hash = EXCLUDED.request_hash,
+                            response_status = EXCLUDED.response_status,
+                            response_body = EXCLUDED.response_body,
+                            expires_at = EXCLUDED.expires_at
+                        """).param("key", key).update();
+
+        HttpResponse<String> retry = create(ALICE, "{\"url\":\"https://docs.example/guide#troubleshooting\"}",
+                "Idempotency-Key", key);
+        assertThat(retry.statusCode()).isEqualTo(200);
+        assertThat(json(retry).get("code").stringValue()).isEqualTo("1000");
     }
 }

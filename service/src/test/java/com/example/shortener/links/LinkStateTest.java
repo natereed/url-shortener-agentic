@@ -22,7 +22,7 @@ class LinkStateTest extends IntegrationTest {
     private LinkRepository links;
 
     @Test
-    @DisplayName("CR-6: just before its expiry a link is active everywhere")
+    @DisplayName("CR-6, CR-7, R-3: just before its expiry a link is active everywhere")
     void beforeExpiry() {
         String url = link(EXPIRY);
         assertState(url, EXPIRY.minus(1, ChronoUnit.MICROS), LinkState.ACTIVE);
@@ -31,7 +31,7 @@ class LinkStateTest extends IntegrationTest {
     }
 
     @Test
-    @DisplayName("CR-6: from the exact moment of its expiry a link is expired everywhere")
+    @DisplayName("CR-6, CR-7, R-3: from the exact moment of its expiry a link is expired everywhere")
     void fromExpiry() {
         String url = link(EXPIRY);
         assertState(url, EXPIRY, LinkState.EXPIRED);

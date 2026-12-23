@@ -137,7 +137,7 @@ class IdleExpiryTest extends IntegrationTest {
 
     @ParameterizedTest
     @CsvSource({"1, 1", "30, 30", "365, 365", "30.0, 30", "3e1, 30"})
-    @DisplayName("CR-8, CR-14, CR-24, CR-26: an idle link shows its setting and its first deadline")
+    @DisplayName("CR-8, R-12, CR-14, CR-24, CR-26: an idle link shows its setting and its first deadline")
     void creates(String submitted, int days) {
         for (String alias : new String[] {null, uniqueAlias()}) {
             HttpResponse<String> response = create(ALICE, """
@@ -158,7 +158,7 @@ class IdleExpiryTest extends IntegrationTest {
     @ParameterizedTest
     @ValueSource(strings = {"0", "-1", "366", "1.5", "0.5", "1e999999999", "1e-999999999", "365.00000000000000001",
         "99999999999999999999999", "\"30\"", "\"\"", "true", "[]", "{}"})
-    @DisplayName("CR-9: anything but a whole number from 1 to 365 is a 400 that names the field")
+    @DisplayName("CR-9, R-12: anything but a whole number from 1 to 365 is a 400 that names the field")
     void rejects(String days) {
         HttpResponse<String> response = create(ALICE, idleBody(uniqueUrl(), days));
         assertThat(response.statusCode()).isEqualTo(400);
@@ -176,7 +176,7 @@ class IdleExpiryTest extends IntegrationTest {
     }
 
     @Test
-    @DisplayName("CR-10, CR-27: without idleExpiryDays a link has the fields of 1.0, stores no visits and never idles out")
+    @DisplayName("CR-10, CR-27, R-12: without idleExpiryDays a link has the fields of 1.0, stores no visits and never idles out")
     void withoutIdleExpiry() {
         String url = uniqueUrl();
         HttpResponse<String> created = create(ALICE, idleBody(url, "null"));
@@ -263,7 +263,7 @@ class IdleExpiryTest extends IntegrationTest {
     }
 
     @Test
-    @DisplayName("CR-28, CR-30: a link in use survives when visits cannot be stored for most of the grace period")
+    @DisplayName("CR-28, CR-30, R-6: a link in use survives when visits cannot be stored for most of the grace period")
     void survivesLateWrites() {
         String url = uniqueUrl();
         String code = idleLink(url);
@@ -284,7 +284,7 @@ class IdleExpiryTest extends IntegrationTest {
 
     @ParameterizedTest
     @ValueSource(longs = {0, 5})
-    @DisplayName("CR-20, CR-21: a visit stored after the stop time, or just before it, does not revive the link")
+    @DisplayName("CR-20, CR-21, R-5: a visit stored after the stop time, or just before it, does not revive the link")
     void doesNotRevive(long secondsBeforeStop) {
         String url = uniqueUrl();
         String code = idleLink(url);
@@ -342,7 +342,7 @@ class IdleExpiryTest extends IntegrationTest {
     }
 
     @Test
-    @DisplayName("CR-11: idleExpiryDays is part of the body that an idempotency key is compared with")
+    @DisplayName("CR-11, R-10: idleExpiryDays is part of the body that an idempotency key is compared with")
     void idempotency() {
         String url = uniqueUrl();
         String key = UUID.randomUUID().toString();
@@ -360,7 +360,7 @@ class IdleExpiryTest extends IntegrationTest {
     }
 
     @Test
-    @DisplayName("CR-16, CR-34: an earlier visit that another instance stores later never moves the deadline back")
+    @DisplayName("CR-16, CR-34, R-8: an earlier visit that another instance stores later never moves the deadline back")
     void storesOutOfOrder() {
         String code = idleLink(uniqueUrl());
         long id = id(code);
