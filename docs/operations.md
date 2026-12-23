@@ -7,12 +7,18 @@ For whoever deploys the service or is on call for it. Settings are described in 
 
 **Contents:** [Deployment checklist](#deployment-checklist) · [Health](#health-and-readiness) ·
 [Metrics and alerts](#metrics-and-alerts) · [Logs](#logs) · [Backups](#backups) ·
-[Migrations](#migrations) · [Scaling limits](#scaling-limits) · [Runbook](#runbook)
+[Migrations](#migrations) · [Upgrading to 1.1](#upgrading-from-10-to-11) ·
+[Rolling back](#rolling-back-to-10) · [Scaling limits](#scaling-limits) ·
+[Lost clicks](#how-clicks-are-lost) · [Early idle expiry](#how-links-in-use-can-expire-early) ·
+[Runbook](#runbook)
 
 ## What to know first
 
 - **Everything needs PostgreSQL.** There is no cache, so without the database even redirects fail (503).
 - **Clicks wait in memory.** A crash loses the clicks that are not written yet.
+- **Visits to links with idle expiry wait in memory** too, separately from clicks. If they cannot be
+  stored for about as long as the grace period (10 minutes),
+  [links in use can expire](#how-links-in-use-can-expire-early).
 - **Rate limits are in memory** too. They are per instance and reset at restart.
 - **Nothing is ever cleaned up** except expired idempotency records, once an hour. Links and clicks
   only grow.
@@ -23,7 +29,12 @@ For whoever deploys the service or is on call for it. Settings are described in 
 - [ ] Block `/actuator/` and `/v3/` from the internet at the proxy. They are public and not rate-limited.
 - [ ] Terminate TLS at the proxy. The service is configured for plain HTTP only.
 - [ ] Allow at least **75 seconds** to stop. Shutdown takes up to 35 s for running requests, then up to
-      30 s (`SHORTENER_CLICK_DRAIN_LIMIT`) for queued clicks. If you raise that limit, raise this too.
+      30 s (`SHORTENER_CLICK_DRAIN_LIMIT`) for queued clicks and waiting visits, which are written at the
+      same time. Spring waits at most 35 s for this and then closes the database pool, so a higher limit
+      only helps if you also raise `SPRING_LIFECYCLE_TIMEOUTPERSHUTDOWNPHASE`. That setting applies to
+      both steps, so allow more than twice its value to stop.
+- [ ] Set the same `SHORTENER_IDLE_EXPIRY_GRACE_PERIOD` on every instance, and keep the instances' clocks
+      synchronized. [Choose it](#choosing-the-grace-period) to outlast your usual database problems.
 - [ ] Set a restart policy. The process exits if the database is unreachable at startup, and
       `compose.yaml` has no restart policy.
 - [ ] Set a container memory limit. The JVM heap may use 75% of it.
@@ -41,7 +52,7 @@ For whoever deploys the service or is on call for it. Settings are described in 
 Each answers 200 when healthy and 503 when not, without details.
 
 - **Do not use `/actuator/health` for liveness.** A database outage would restart every instance,
-  which does not help and loses queued clicks.
+  which does not help and loses queued clicks and waiting visits.
 - **Give the readiness probe a timeout of about 3 seconds.** It needs a database connection, and may
   wait 1 second (`SHORTENER_DB_POOL_TIMEOUT`) to get one. An exhausted pool therefore also fails readiness.
 - In a database outage all instances become unready together, so visitors may see the load balancer's
@@ -59,6 +70,10 @@ Each answers 200 when healthy and 503 when not, without details.
 | `shortener_clicks_dropped_total{reason}` | Clicks lost: `queue_full`, `insert_failed` or `shutdown` |
 | `shortener_clicks_written_total` | Clicks stored |
 | `shortener_click_queue_depth` | Clicks waiting. The capacity is 10,000 |
+| `shortener_visits_waiting` | Links with idle expiry whose latest visit is not stored yet. One per link, however often it is visited |
+| `shortener_visits_oldest_age_seconds` | How long the oldest of these visits has waited, or 0. Normally about a second. Compare it with the grace period |
+| `shortener_visits_stored_total` | Updates of a link's latest visit. Lower than the number of visits, because each round stores only the latest |
+| `shortener_visits_rejected_total` | Visits not stored because the link had expired or been deleted, or would expire within 5 seconds. An occasional one is normal |
 | `shortener_redirects_total{outcome}` | Redirect requests: `redirected`, `not_found` or `gone`. Includes `HEAD`, which records no click |
 | `shortener_rate_limited_total{limiter}` | Requests refused with 429: `api_key` or `redirect` |
 | `http_server_requests_seconds_*` | Requests by status and route: count, total time and maximum |
@@ -74,6 +89,7 @@ The thresholds are starting points, not measured values. Adjust them to your tra
 | **Clicks dropped** | `sum by (reason) (increase(shortener_clicks_dropped_total[5m])) > 0` | [Clicks dropped](#clicks-are-dropped) |
 | **Queue filling** | `shortener_click_queue_depth > 5000` for 1 min | [Clicks dropped](#clicks-are-dropped) |
 | **Writer stopped** | `shortener_click_queue_depth > 0 and rate(shortener_clicks_written_total[5m]) == 0` for 5 min | [Writer stopped](#the-click-writer-has-stopped) |
+| **Visits not stored** | `shortener_visits_oldest_age_seconds > 60` for 1 min. Make it urgent at half the grace period (`> 300`) | [Visits](#visits-are-not-stored) |
 | **Server errors** | `sum(rate(http_server_requests_seconds_count{status=~"5.."}[5m])) / sum(rate(http_server_requests_seconds_count[5m])) > 0.01` for 5 min | [Outage](#the-database-is-down), [slow](#the-database-is-slow-or-the-pool-is-exhausted) |
 | **Pool exhausted** | `hikaricp_connections_pending > 0` for 1 min | [Slow database](#the-database-is-slow-or-the-pool-is-exhausted) |
 | **Not ready** | Readiness probe fails for 1 min | [Outage](#the-database-is-down) |
@@ -89,6 +105,10 @@ Also alert on the database's disk space, connections and backups, which the serv
   `management.metrics.distribution.percentiles-histogram` for `http.server.requests`.
 - **Clicks dropped at shutdown.** `reason="shutdown"` rises after the web server has stopped, so
   Prometheus will not normally see it. Alert on the log message instead.
+- **Visits lost at shutdown or in a crash.** No metric counts them. Shutdown logs
+  `The latest visits to N links were not stored within the shutdown limit`; a crash logs nothing.
+- **Links that expired through lack of use.** Their redirects count as `gone`, like all expired and
+  deleted links.
 - **Clicks lost in a crash**, or that failed before they reached the queue. The latter log
   `Could not record a click`.
 - **Refusals because too many creates or statistics requests are running.** They appear only as 503s.
@@ -117,6 +137,9 @@ docker compose logs --no-log-prefix shortener | grep '<request id>'
 | `Dropped N clicks after 3 failed inserts: …` | Clicks lost, `insert_failed` |
 | `Dropped N clicks that were not written within the shutdown limit` | Clicks lost, `shutdown` |
 | `Could not record a click: …` | One click lost. The redirect still worked |
+| `Could not store visits, will keep trying: …` | Storing visits failed. Logged once when it starts failing, not every second. Nothing is lost yet |
+| `Visits are being stored again` | The end of that failure |
+| `The latest visits to N links were not stored within the shutdown limit` | Visits lost at shutdown. Those links may expire early |
 | `Unexpected error` | A request got 500. Has a stack trace. Please report it as a bug |
 
 Dropping clicks because the queue is full is **not** logged, only counted.
@@ -164,6 +187,10 @@ docker compose exec -T postgres pg_dump -U shortener -d shortener -Fc > shortene
    brought back old key hashes and revoked keys; a non-empty list corrects them at startup.
 6. Check readiness, then follow a known link.
 
+Visits made after the backup are lost too, so links with idle expiry go back to an older deadline and
+some that are in use may have expired. A [longer grace period](#choosing-the-grace-period), at least as
+long as the time since the backup, keeps them working until they are visited again.
+
 Practise this on a copy before you need it.
 
 ## Migrations
@@ -177,8 +204,12 @@ requests. If one fails, the process exits.
 | V2 | `links` and the `link_code_seq` sequence |
 | V3 | `idempotency_keys` |
 | V4 | `click_events` and its statistics index |
+| V5 (1.1) | The index `links_dedupe_fragment_idx` on `links`, for finding duplicates by fragment |
+| V6 (1.1) | `idle_expiry_days` and `last_visited_at` on `links`, with a check on the first, and `idle_expiry_days` on `idempotency_keys` |
 
-- **There are no down migrations.** To go back, restore a backup or write a new migration. Back up first.
+- **There are no down migrations.** Going back from 1.1 to 1.0 needs none; see
+  [Rolling back](#rolling-back-to-10). To undo a schema change, restore a backup or write a new
+  migration. Back up first.
 - **Never edit an applied script.** Flyway compares checksums and refuses to start.
 - **Slow migrations fail.** They use the service's connections, which give up after 10 seconds without
   a reply (`SHORTENER_DB_SOCKET_TIMEOUT`). Building an index on a large table can take longer, so raise
@@ -191,6 +222,76 @@ To see what has been applied:
 ```sql
 SELECT installed_rank, version, description, success FROM flyway_schema_history ORDER BY installed_rank;
 ```
+
+## Upgrading from 1.0 to 1.1
+
+The first 1.1 instance to start applies V5 and V6. No existing row is changed, and there is no manual
+data step. 1.0 instances can keep running meanwhile.
+
+### What the migrations do to a busy or large database
+
+| | V5: new index | V6: new columns |
+|---|---|---|
+| **Work** | Reads all of `links` and writes an index. Takes longer the more links there are | Changes only table definitions. Existing rows are neither rewritten nor checked, so size does not matter |
+| **Blocks** | Creating new links and deleting links, until the index is built. Redirects, details, statistics and click writing continue | Everything that uses `links`, redirects included, but only for a moment once it has its lock |
+| **Clients of 1.0 see** | If it takes long: 503 for deletes after 2 s and for creates after 5 s | A pause of up to about 2 s while V6 waits for its lock |
+| **Fails if** | It takes longer than `SHORTENER_DB_SOCKET_TIMEOUT` (10 s) | A long query or open transaction keeps it waiting for more than 2 s: `lock timeout` in the log |
+
+After a failure the new instance exits, that migration is rolled back, and it runs again at the next
+start. If V6 fails, V5 stays applied. 1.0 keeps running in either case.
+
+**How long V5 takes has not been measured**, and the tests upgrade only a very small database. Time it on
+a copy of yours. For a large `links` table:
+
+- Raise `SHORTENER_DB_SOCKET_TIMEOUT` well above the measured time, for example to `10m`, on the first
+  1.1 instance only. Restart that instance with the normal value afterwards.
+- Choose a quiet time, because creates and deletes fail while the index is built.
+- Pause automatic restarts for this instance. Otherwise each failed attempt blocks creates again.
+- After a timeout, PostgreSQL may go on building the index, and blocking creates, although the instance
+  has exited. Find the query as in [the runbook](#the-database-is-slow-or-the-pool-is-exhausted) and end
+  it before you try again.
+- **Do not create the index by hand beforehand.** V5 would then fail because it already exists.
+- Allow disk space for it: by estimate about 100 MB per million links, more with long fragments.
+
+### Order of deployment
+
+1. **Back up** the database.
+2. Look for long-running queries and open transactions, and end them or let them finish.
+3. Start **one** 1.1 instance and wait for its readiness. The migrations are then done.
+4. Replace the other instances.
+5. **Only when no 1.0 instance is left**, let clients use `idleExpiryDays`. 1.0 ignores the field, does
+   not record visits, and redirects even after a link has idled out. A visit that 1.0 serves therefore
+   does not keep a link alive.
+6. Add the [alert](#suggested-alerts) for visits that are not stored.
+
+While both versions run:
+
+- 1.0 still returns an existing link for a URL that differs only in the fragment. 1.1 does not. Links that
+  1.0 creates in this time work correctly in 1.1.
+- Both use the same lock for duplicates, so they do not create two links for the same URL.
+- A create with an `Idempotency-Key` can be retried on either version. If 1.0 answered the original
+  request, 1.1 cannot tell whether a retry has a different `idleExpiryDays`, and returns the original
+  response instead of 422. This ends when 1.0's records expire (24 hours).
+
+Links that 1.0 returned for the wrong fragment are not repaired. The client must shorten the URL again,
+without the old `Idempotency-Key`.
+
+## Rolling back to 1.0
+
+Deploy 1.0 and **leave the schema as it is**. 1.0 does not use the new index and columns, and names its
+own columns in every statement. Flyway by default accepts migrations that are newer than the ones it knows.
+
+> No test covers starting the 1.0 build on an upgraded database. Try it on a copy before you rely on it.
+
+| After the rollback | |
+|---|---|
+| Fragments | The bug is back. For URLs that differ only in the fragment, 1.0 returns the oldest link. Links created by 1.1 keep working |
+| Links with idle expiry | They no longer expire through lack of use, and those that already had **work again**. A fixed expiry still applies |
+| `idleExpiryDays` | Ignored in new requests and not shown |
+| Visits | Not recorded as visits, only as clicks |
+
+**Before you upgrade again**, [restore the visits from the clicks](#restoring-visits-from-clicks) while
+1.0 is still running. Otherwise links that were in use under 1.0 can expire as soon as 1.1 starts.
 
 ## Scaling limits
 
@@ -224,14 +325,21 @@ longer bursts but does not write faster. At 500 redirects per second, 10,000 cli
 worth. More instances add more writers.
 
 The load test (`mvn test -Pload`) requires 500 redirects per second with all clicks stored within
-5 seconds. Anything above that is untested.
+5 seconds. Anything above that is untested, and the test follows no links with idle expiry.
+
+### In-memory visits
+
+Each instance keeps the latest unstored visit of every link with idle expiry, and one thread stores them
+every second. There is one entry per link, not per visit, and **no limit** on their number, because
+dropping one could expire a link in use. During a long failure to store them, memory use grows with the
+number of different links visited. A link that is in constant use is updated once a second by each instance.
 
 ### Database connections and size
 
 - Each instance opens up to 20 connections. PostgreSQL allows 100 by default and reserves a few, so
   **four instances** is the most at default settings.
-- Creates can hold 10 connections and statistics 4, which leaves 6 of the 20 for redirects, logins and
-  clicks. If you raise those limits, raise the pool size as well.
+- Creates can hold 10 connections and statistics 4, which leaves 6 of the 20 for redirects, logins,
+  clicks and visits. If you raise those limits, raise the pool size as well.
 - `click_events` grows by one row per click, forever. Statistics slow down with the number of clicks on
   the link in the period. The load test covers one million clicks on one link.
 
@@ -248,6 +356,55 @@ The load test (`mvn test -Pload`) requires 500 redirects per second with all cli
 Lost clicks cannot be recovered. The reverse is also possible: if a batch is saved but the reply is
 lost, the retry stores it twice.
 
+A lost click does not affect idle expiry. Visits are recorded separately.
+
+## How links in use can expire early
+
+A redirect notes the visit in memory, and a background thread stores it about a second later. If that
+fails it tries again every second, without giving up. A link expires early only if its latest visit is
+not stored before its idle deadline **plus the grace period**:
+
+| Cause | Effect |
+|---|---|
+| Visits cannot be stored for about as long as the grace period | Links whose deadline falls in this time expire, although they are visited |
+| The database or the whole service is down for longer than the grace period | The same, because nobody can visit the links and time still passes |
+| Crash, `kill -9` or out of memory | Loses that instance's unstored visits, normally about a second's worth. This matters only for links that are not visited again before they expire |
+| Shutdown runs out of time | The same, and it is logged |
+| A 1.0 instance served the visit | It was never recorded as a visit |
+
+A visit is stored only if the link will still be active 5 seconds later. With the one-second interval and
+the time to write, count on the grace period **less about 8 seconds**.
+
+### Choosing the grace period
+
+`SHORTENER_IDLE_EXPIRY_GRACE_PERIOD` is 10 minutes by default and can be from `1m` to `30d`. Make it longer
+than the database problems that links in use should survive. The cost is that unused links stay reachable
+for that much longer.
+
+It is read at startup and applies to every link with idle expiry, including existing ones:
+
+- **Raising it** revives links that expired through lack of use within the added time. If the same URL has
+  been shortened again since, two links for it are then active.
+- **Lowering it** at once expires links that are past their deadline by more than the new value.
+- **While instances have different values**, they disagree about links in between. Finish the deployment
+  quickly.
+
+### Restoring visits from clicks
+
+If clicks were stored but visits were not, this statement copies the time of each link's latest click. Use
+it after early expiry, or before you upgrade again after a rollback. It revives links that expired early.
+
+```sql
+UPDATE links l SET last_visited_at = c.latest
+FROM (SELECT link_id, max(clicked_at) AS latest FROM click_events GROUP BY link_id) c
+WHERE c.link_id = l.id AND l.idle_expiry_days IS NOT NULL
+  AND c.latest > COALESCE(l.last_visited_at, l.created_at);
+```
+
+It reads all of `click_events`, so it can take a while on a large database. Lost clicks cannot be
+restored this way. As with raising the grace period, a URL that was shortened again can end up with two
+active links.
+
 ## Runbook
 
 The architecture document was not available when this was written, so these failure modes come from the
@@ -263,6 +420,9 @@ Read the last lines of the log.
 | Log says | Do this |
 |---|---|
 | `… must be set`, `must be positive` or similar | Fix the named setting |
+| `idle-expiry.grace-period …` | Set `SHORTENER_IDLE_EXPIRY_GRACE_PERIOD` from `1m` to `30d`, with a unit. A bare `600` means 600 milliseconds |
+| `lock timeout`, during migration V6 | A long query or open transaction is using `links`. Let it finish or end it, then start again. See [Upgrading](#upgrading-from-10-to-11) |
+| A read timeout during migration V5 | The `links` table is large. See [Upgrading](#upgrading-from-10-to-11) before you try again |
 | `SHORTENER_API_KEYS is invalid: …` | Fix the entry. The message gives its position or name, never the key |
 | `SHORTENER_TRUSTED_PROXIES has an invalid address or range` | Use addresses or CIDR ranges, not host names |
 | A connection or authentication error | Check the database, its URL and its credentials, then start the service again |
@@ -274,12 +434,16 @@ Read the last lines of the log.
 log repeats `The database is unavailable or too slow`.
 
 **Impact:** all short links are down. Queued clicks are lost within seconds, because each batch is
-dropped after 3 attempts. Few are added meanwhile, because redirects fail as well.
+dropped after 3 attempts. Few are added meanwhile, because redirects fail as well. Visits to links with
+idle expiry are kept and stored once the database is back.
 
 1. Restore the database. Check its disk space, connection count and network.
-2. **Do not restart the service.** It reconnects by itself, and cannot start without the database.
+2. **Do not restart the service.** It reconnects by itself, cannot start without the database, and would
+   lose the waiting visits.
 3. Confirm that readiness is 200 and a known link redirects.
 4. Note the increase in `shortener_clicks_dropped_total{reason="insert_failed"}` as the loss.
+5. If the outage lasted about as long as the grace period or longer, some links in use may have expired.
+   See [Visits are not stored](#visits-are-not-stored), from step 4.
 
 ### The database is slow or the pool is exhausted
 
@@ -314,7 +478,8 @@ Redirects still work; only statistics are affected. Look at the `reason`:
   database was unavailable or slow. For any other error, check the PostgreSQL log and disk space. One
   bad row makes its whole batch fail.
 - **`shutdown`:** the database was too slow while the service stopped. Fix that, or raise
-  `SHORTENER_CLICK_DRAIN_LIMIT` together with the container's stop timeout.
+  `SHORTENER_CLICK_DRAIN_LIMIT` together with Spring's limit and the container's stop timeout, as in the
+  [checklist](#deployment-checklist).
 
 ### The click writer has stopped
 
@@ -326,11 +491,41 @@ is healthy. An out-of-memory error can end the writer thread, for example.
 2. Restart the instance. If the thread has ended, the queued clicks are lost.
 3. Check the memory limit and heap metrics.
 
+### Visits are not stored
+
+**Signs:** `shortener_visits_oldest_age_seconds` keeps rising. Usually the log has
+`Could not store visits, will keep trying`, but not if a lock on the link is the cause.
+
+**Impact:** none until the age nears the grace period. From then on, links in use expire and answer 410.
+
+1. Check whether the database is [down](#the-database-is-down) or
+   [slow](#the-database-is-slow-or-the-pool-is-exhausted), and fix that first. Look for sessions that hold
+   locks on `links`.
+2. If the database is healthy, take a thread dump as described above and look for a thread named
+   `visit-writer`.
+3. **Do not restart while the writer is only failing**, because shutdown loses visits that still cannot be
+   stored. Restart if the thread has ended. Its waiting visits are then lost.
+4. Afterwards, check for links that expired although they were in use:
+
+   ```sql
+   SELECT l.code, l.last_visited_at, max(c.clicked_at) AS latest_click
+   FROM links l JOIN click_events c ON c.link_id = l.id
+   WHERE l.idle_expiry_days IS NOT NULL AND l.deleted_at IS NULL
+   GROUP BY l.id
+   HAVING max(c.clicked_at) > COALESCE(l.last_visited_at, l.created_at) + interval '10 seconds';
+   ```
+
+   This reads many rows on a large database. It lists links with a click that was not stored as a visit,
+   whether or not they have expired.
+5. To bring them back, [restore the visits from the clicks](#restoring-visits-from-clicks). If the clicks
+   are missing too, [raise the grace period](#choosing-the-grace-period) until the links have been visited.
+
 ### An instance crashed or was killed
 
 At most a full queue of clicks was lost, normally about one second's worth. The last scraped
-`shortener_click_queue_depth` gives a rough figure. Links are safe, because creates are committed before
-they are confirmed. Clients can safely retry a create that had an `Idempotency-Key`.
+`shortener_click_queue_depth` gives a rough figure. Unstored visits to links with idle expiry are lost as
+well, normally also about a second's worth; `shortener_visits_waiting` shows for how many links. The next
+visit makes up for it. Links are safe, because creates are committed before they are confirmed. Clients can safely retry a create that had an `Idempotency-Key`.
 
 If instances are killed during deployments, the stop timeout is probably below 75 seconds.
 

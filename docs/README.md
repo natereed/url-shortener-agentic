@@ -3,11 +3,13 @@
 An HTTP service that turns long URLs into short codes, redirects visitors and reports click
 analytics. It runs on Java 25, Spring Boot 4 and PostgreSQL 17.
 
-- **Links:** API clients create, read and delete short links, with an optional custom alias and expiry.
+- **Links:** API clients create, read and delete short links, with an optional custom alias. A link can
+  expire at a fixed time, after a period without visits, or never.
 - **Redirects:** anyone can follow `GET /{code}`, which answers with a 302 to the long URL.
 - **Statistics:** the owner of a link can read its clicks per day, unique visitors and top referrers.
 
-To run it in production, read [operations.md](operations.md) too.
+To run it in production, read [operations.md](operations.md) too. If you are coming from version 1.0,
+see the [changelog](CHANGELOG.md) and [how to upgrade](operations.md#upgrading-from-10-to-11).
 
 **Contents:** [Quick start](#quick-start) · [Running without Compose](#running-without-compose) ·
 [Tests](#tests) · [Configuration](#configuration) · [API keys](#api-keys) · [API](#api) ·
@@ -55,7 +57,7 @@ export SHORTENER_VISITOR_HASH_SALT="$(openssl rand -hex 32)"   # keep this value
 export SHORTENER_API_KEYS="web:$(openssl rand -hex 32)"
 
 mvn package -DskipTests
-java -jar target/url-shortener-1.0.0.jar
+java -jar target/url-shortener-1.1.0.jar
 ```
 
 The database must be reachable at startup, or the process exits.
@@ -94,7 +96,8 @@ milliseconds. Sizes also take a unit, such as `16KB`; a bare number means bytes.
 | Environment variable | Property | Default | Meaning |
 |---|---|---|---|
 | `SHORTENER_API_KEYS` | `shortener.api-keys` | empty | Comma-separated `name:key` entries. See [API keys](#api-keys) |
-| `SHORTENER_DEFAULT_LINK_EXPIRY` | `shortener.default-link-expiry` | empty | Expiry for new links that do not specify one. Empty means they never expire |
+| `SHORTENER_DEFAULT_LINK_EXPIRY` | `shortener.default-link-expiry` | empty | Fixed expiry for new links that do not specify `expiresAt`, including links with idle expiry. Empty means no fixed expiry |
+| `SHORTENER_IDLE_EXPIRY_GRACE_PERIOD` | `shortener.idle-expiry.grace-period` | `10m` | How long a link with [idle expiry](#idle-expiry) still works after its idle deadline. From `1m` to `30d`. Use the same value on every instance. See [how to choose it](operations.md#choosing-the-grace-period) |
 | `SHORTENER_IDEMPOTENCY_RETENTION` | `shortener.idempotency-retention` | `24h` | How long an `Idempotency-Key` is remembered |
 | `SHORTENER_REQUEST_BODY_LIMIT` | `shortener.request-body-limit` | `16KB` | Largest request body under `/api/v1` |
 | `SHORTENER_TRUSTED_PROXIES` | `shortener.trusted-proxies` | empty | Comma-separated addresses or CIDR ranges whose `X-Forwarded-For` is believed. **Set this behind a proxy**, or all visitors share one rate limit and count as one address in statistics |
@@ -120,7 +123,7 @@ Each limit is per instance and also the size of the burst that a client may send
 | `SHORTENER_CLICK_FLUSH_INTERVAL` | `shortener.clicks.flush-interval` | `1s` | Longest wait before a partial batch is written |
 | `SHORTENER_CLICK_INSERT_ATTEMPTS` | `shortener.clicks.insert-attempts` | `3` | Attempts before a batch is dropped |
 | `SHORTENER_CLICK_RETRY_DELAY` | `shortener.clicks.retry-delay` | `500ms` | Wait after the first failure. Doubles each time |
-| `SHORTENER_CLICK_DRAIN_LIMIT` | `shortener.clicks.drain-limit` | `30s` | Longest time shutdown spends writing queued clicks |
+| `SHORTENER_CLICK_DRAIN_LIMIT` | `shortener.clicks.drain-limit` | `30s` | Longest time shutdown spends writing queued clicks and, at the same time, visits to links with idle expiry. More than `35s` has no effect unless you also raise [Spring's limit](operations.md#deployment-checklist) |
 | `SHORTENER_STATS_MAX_CONCURRENT` | `shortener.stats.max-concurrent` | `4` | Statistics requests that may run at once |
 | `SHORTENER_STATS_MAX_CONCURRENT_PER_KEY` | `shortener.stats.max-concurrent-per-key` | `2` | The same, for one API key |
 | `SHORTENER_STATS_PERMIT_TIMEOUT` | `shortener.stats.permit-timeout` | `1s` | How long a statistics request waits for its turn before a 503 |
@@ -142,7 +145,7 @@ The create, statistics, connect, socket and query timeouts use whole seconds, so
 dropped.
 
 `application.yaml` also fixes some framework settings. The most relevant: graceful shutdown waits up
-to `35s` for running requests, and only the `health` and `prometheus` Actuator endpoints are exposed.
+to `35s` for running requests, then up to `35s` for the background writers, and only the `health` and `prometheus` Actuator endpoints are exposed.
 
 ## API keys
 
@@ -220,27 +223,92 @@ Content-Type: application/json
 | `url` | Yes | `http` or `https`, at most 2,048 printable ASCII characters, no backslashes. No user information, no `%` in the host, and not this service's own host. The service never contacts the URL |
 | `alias` | No | 3 to 32 letters, digits, `-` or `_`. Case-sensitive. Not one of `api`, `actuator`, `health`, `metrics`, `docs`, `swagger-ui`, `v3`, `static`, `admin`, `login`, `error`, `webjars`, in any case |
 | `expiresAt` | No | In the future, with seconds and a UTC offset, such as `2030-04-01T00:00:00Z` or `2030-04-01T02:00:00+02:00` |
+| `idleExpiryDays` | No | A whole number from 1 to 365, as a JSON number. The link expires after this many days without a visit. See [Idle expiry](#idle-expiry) |
 
 `null` means the same as leaving a field out. Unknown fields are ignored.
 
 **Without an alias**, the service generates a code. If the same API key already has an active link
-with a generated code for the same URL, it returns that link with **200** instead, and leaves its
-expiry unchanged. The comparison ignores the case of the scheme and host, a default port and the
-fragment.
+with a generated code for the same URL, it returns that link with **200** instead. That link keeps its
+own expiry settings, whatever the new request asks for.
+
+The comparison ignores the case of the scheme and host, and a default port. Everything else counts,
+including the fragment: `/guide#install`, `/guide#usage`, `/guide#` and `/guide` get four different links.
 
 **With an alias**, there is no such check. If the code was ever used, by any key, the result is 409
 `alias-taken`. Codes of expired and deleted links are never released.
 
 **Safe retries.** Send an `Idempotency-Key` of 1 to 255 printable ASCII characters:
 
-- The same key with the same `url`, `alias` and `expiresAt` returns the original status and body, even
-  if the link has since expired or been deleted.
+- The same key with the same `url`, `alias`, `expiresAt` and `idleExpiryDays` returns the original
+  status and body, even if the link has since expired or been deleted.
 - The same key with different values gives 422 `idempotency-key-reused`.
 - If the first request is still running, the result is 409 `idempotency-in-progress`. Retry shortly.
 - Only successful creates are remembered, so after an error you can correct the body and reuse the key.
 
 > Generated codes are sequential, so anyone can guess them. Do not rely on a short link to keep its
 > destination secret.
+
+### Idle expiry
+
+A link created with `idleExpiryDays` expires when nobody has visited it for that many days:
+
+```sh
+curl -i localhost:8080/api/v1/links -H "X-API-Key: $KEY" -H 'Content-Type: application/json' \
+  -d '{"url": "https://example.com/guide#install", "idleExpiryDays": 30}'
+```
+
+```
+HTTP/1.1 201
+Content-Type: application/json
+
+{
+  "code": "1001",
+  "shortUrl": "http://localhost:8080/1001",
+  "url": "https://example.com/guide#install",
+  "createdAt": "2030-01-15T09:30:00.123456Z",
+  "expiresAt": null,
+  "idleExpiryDays": 30,
+  "idleExpiresAt": "2030-02-14T09:30:00.123456Z"
+}
+```
+
+`idleExpiresAt` is the idle deadline: when the link expires if it is not visited again. If somebody
+follows the link on 1 February at 12:00 UTC, `GET /api/v1/links/1001` then shows:
+
+```
+{
+  "code": "1001",
+  "shortUrl": "http://localhost:8080/1001",
+  "url": "https://example.com/guide#install",
+  "createdAt": "2030-01-15T09:30:00.123456Z",
+  "expiresAt": null,
+  "idleExpiryDays": 30,
+  "idleExpiresAt": "2030-03-03T12:00:00Z",
+  "status": "active"
+}
+```
+
+- **What counts as a visit:** every `GET /{code}` that is answered with 302, including bots and link
+  previews. `HEAD` requests, reading the details or statistics, and creating the same URL again do not
+  count.
+- **A day** is 24 hours. The first period starts when the link is created.
+- **With a fixed expiry too**, from `expiresAt` or the configured default, the link expires at
+  whichever comes first. `idleExpiresAt` never shows a later time than `expiresAt`, and visits never
+  change `expiresAt`.
+- **Grace period:** the link still works for 10 minutes after its idle deadline, because visits are
+  stored in the background. During that time `idleExpiresAt` is in the past while `status` is still
+  `active`. A visit then restarts the period, except in about the last 5 seconds. There is no grace
+  period after `expiresAt`.
+- **Delay:** a visit normally shows in `idleExpiresAt` after about a second.
+- **Once expired**, the link answers 410 like any other expired link, and later visits do not revive it.
+  Its code stays taken, and its details and statistics stay readable.
+
+The setting cannot be changed after the link is created. Links without it do not have the fields
+`idleExpiryDays` and `idleExpiresAt` in any response. An invalid value gives a 400 `validation-error`
+with the message `must be a whole number from 1 to 365`.
+
+In rare cases a link in use can expire early, for example after a long database problem. See
+[operations.md](operations.md#how-links-in-use-can-expire-early).
 
 ### Get a link's details
 
@@ -263,6 +331,7 @@ Content-Type: application/json
 ```
 
 `status` is `active`, `expired` or `deleted`. A deleted link is always `deleted`, even after its expiry.
+A link with [idle expiry](#idle-expiry) also shows `idleExpiryDays` and `idleExpiresAt`.
 
 A code that does not exist, or that belongs to another key, gives 404. The same applies to statistics
 and deletion:
@@ -376,7 +445,7 @@ Cache-Control: no-store
 ```
 
 An unknown code gives 404, and an expired or deleted link gives 410. `HEAD` gives the same status and
-headers as `GET` but records no click.
+headers as `GET` but records no click and is not a visit for [idle expiry](#idle-expiry).
 
 ### Errors
 
@@ -410,7 +479,7 @@ Only `validation-error` has `errors`. Clients should act on `type`, because the 
 | Status | `type`, after `urn:shortener:problem:` | Meaning |
 |---|---|---|
 | 400 | `validation-error` | A field, date or `Idempotency-Key` is invalid |
-| 400 | `malformed-request` | The body is not a JSON object, or the HTTP request is invalid |
+| 400 | `malformed-request` | The body is not a JSON object, or the HTTP request or its path is invalid |
 | 401 | `unauthorized` | The API key is missing, unknown or revoked |
 | 404 | `link-not-found` | No such link, or it belongs to another key |
 | 404 | `not-found` | No such path |
@@ -426,6 +495,11 @@ Only `validation-error` has `errors`. Clients should act on `type`, because the 
 | 500 | `internal-error` | Unexpected. Report the `X-Request-Id` |
 | 503 | `service-unavailable` | The database is unavailable or slow, or too many creates or statistics requests are running. Wait for the seconds in `Retry-After`, always 5 |
 
+**Codes that cannot exist.** A value that does not have the shape of a code gets 404, like an unknown
+code. The exception is a path that the service rejects as unsafe before it looks at the code, which gets
+400 `malformed-request`. That includes any path with an encoded slash (`/a%2Fb`), backslash (`%5C`),
+full stop (`%2E`) or null character (`%00`). Under `/api/v1` this happens before the API key is checked.
+
 **What counts towards the rate limits.** All of a key's management requests share one limit, and
 failed ones count too. The limit per client IP covers every public path except those under
 `/actuator/` and `/v3/`, so 404s and 410s count. Requests with an invalid API key are not limited.
@@ -438,6 +512,7 @@ statistics after about a second.
 
 - **Privacy:** the service stores the link, the time, the referrer's host, and a salted hash of the
   visitor's IP address and user agent. It never stores the raw address, user agent or full referrer.
+  For a link with idle expiry it also stores the time of the latest visit.
 - **Accuracy:** clicks can be lost under overload, in a database outage or in a crash, and in rare
   cases a retry can store them twice. Do not bill from these figures. See
   [operations.md](operations.md#how-clicks-are-lost).
