@@ -8,7 +8,11 @@ import org.springframework.stereotype.Repository;
 @Repository
 class IdempotencyRepository {
 
-    record StoredResponse(byte[] requestHash, int status, String body) {
+    /**
+     * @param idleExpiryDays the submitted value, or 0 for none; null if version 1.0, which ignored it,
+     *     stored the response
+     */
+    record StoredResponse(byte[] requestHash, Integer idleExpiryDays, int status, String body) {
     }
 
     private final JdbcClient jdbc;
@@ -27,13 +31,14 @@ class IdempotencyRepository {
 
     Optional<StoredResponse> find(long ownerId, String key, Instant now) {
         return jdbc.sql("""
-                        SELECT request_hash, response_status, response_body FROM idempotency_keys
+                        SELECT request_hash, idle_expiry_days, response_status, response_body FROM idempotency_keys
                         WHERE api_key_id = :owner AND idempotency_key = :key AND expires_at > :now
                         """)
                 .param("owner", ownerId)
                 .param("key", key)
                 .param("now", LinkRepository.utc(now))
-                .query((rs, row) -> new StoredResponse(rs.getBytes(1), rs.getInt(2), rs.getString(3)))
+                .query((rs, row) -> new StoredResponse(
+                        rs.getBytes(1), rs.getObject(2, Integer.class), rs.getInt(3), rs.getString(4)))
                 .optional();
     }
 
@@ -41,10 +46,12 @@ class IdempotencyRepository {
     void save(long ownerId, String key, StoredResponse response, Instant expiresAt) {
         jdbc.sql("""
                         INSERT INTO idempotency_keys
-                            (api_key_id, idempotency_key, request_hash, response_status, response_body, expires_at)
-                        VALUES (:owner, :key, :hash, :status, :body, :expires)
+                            (api_key_id, idempotency_key, request_hash, idle_expiry_days, response_status, response_body,
+                             expires_at)
+                        VALUES (:owner, :key, :hash, :idleDays, :status, :body, :expires)
                         ON CONFLICT (api_key_id, idempotency_key) DO UPDATE SET
                             request_hash = EXCLUDED.request_hash,
+                            idle_expiry_days = EXCLUDED.idle_expiry_days,
                             response_status = EXCLUDED.response_status,
                             response_body = EXCLUDED.response_body,
                             expires_at = EXCLUDED.expires_at
@@ -52,6 +59,7 @@ class IdempotencyRepository {
                 .param("owner", ownerId)
                 .param("key", key)
                 .param("hash", response.requestHash())
+                .param("idleDays", response.idleExpiryDays())
                 .param("status", response.status())
                 .param("body", response.body())
                 .param("expires", LinkRepository.utc(expiresAt))

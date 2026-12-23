@@ -77,6 +77,22 @@ class ErrorsAndOperationsTest extends IntegrationTest {
     }
 
     @Test
+    @DisplayName("CR-41, CR-42: an unsafe path is a 400 on every operation with a code, and a malformed code a 404")
+    void malformedPaths() throws IOException {
+        for (String[] operation : new String[][] {
+            {"GET", "/", ""}, {"GET", "/api/v1/links/", ""}, {"DELETE", "/api/v1/links/", ""},
+            {"GET", "/api/v1/links/", "/stats"}}) {
+            for (String unsafe : List.of("a%2Fb", "a%5Cb", "a%2Eb", "a%00b")) {
+                String path = operation[1] + unsafe + operation[2];
+                assertThat(raw(operation[0] + " " + path + " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"))
+                        .as(operation[0] + " " + path).startsWith("HTTP/1.1 400")
+                        .contains("urn:shortener:problem:malformed-request");
+            }
+            assertProblem(call(operation[0], operation[1] + "a.b" + operation[2], ALICE, null), 404, "link-not-found");
+        }
+    }
+
+    @Test
     @DisplayName("M-47: a body over 16 KB is a 413, with or without a Content-Length")
     void limitsBody() {
         String large = body(uniqueUrl()) + " ".repeat(16 * 1024);

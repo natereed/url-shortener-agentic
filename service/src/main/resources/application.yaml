@@ -8,6 +8,10 @@ shortener:
   api-keys: ${SHORTENER_API_KEYS:}
   # For example 90d. Empty means that links never expire by default.
   default-link-expiry: ${SHORTENER_DEFAULT_LINK_EXPIRY:}
+  idle-expiry:
+    # How long a link still works after its idle deadline, so that visits that are stored late still
+    # count. From 1m to 30d, and the same on all instances. Raising it can revive links that just expired.
+    grace-period: ${SHORTENER_IDLE_EXPIRY_GRACE_PERIOD:10m}
   idempotency-retention: ${SHORTENER_IDEMPOTENCY_RETENTION:24h}
   request-body-limit: ${SHORTENER_REQUEST_BODY_LIMIT:16KB}
   # Comma-separated addresses or CIDR ranges whose X-Forwarded-For is believed.
@@ -25,6 +29,7 @@ shortener:
     insert-attempts: ${SHORTENER_CLICK_INSERT_ATTEMPTS:3}
     # Doubles after each failed attempt.
     retry-delay: ${SHORTENER_CLICK_RETRY_DELAY:500ms}
+    # Also limits storing the last visits to links with idle expiry, at the same time.
     # The container's stop grace period must cover this and the web server's shutdown.
     drain-limit: ${SHORTENER_CLICK_DRAIN_LIMIT:30s}
   stats:
@@ -64,6 +69,10 @@ spring:
   autoconfigure:
     # Only API keys authenticate, so no default user or generated password.
     exclude: org.springframework.boot.security.autoconfigure.UserDetailsServiceAutoConfiguration
+  jackson:
+    deserialization:
+      # Otherwise 365.00000000000000001 is rounded to 365 before it can be rejected.
+      use-big-decimal-for-floats: true
   jdbc:
     template:
       query-timeout: ${shortener.database.query-timeout}

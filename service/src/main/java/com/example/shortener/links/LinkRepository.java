@@ -1,7 +1,9 @@
 package com.example.shortener.links;
 
+import com.example.shortener.config.ShortenerProperties;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
@@ -14,7 +16,8 @@ import org.springframework.stereotype.Repository;
 class LinkRepository {
 
     private static final String COLUMNS =
-            "id, code, url, created_at, expires_at, " + LinkState.SQL + " AS state";
+            "id, code, url, created_at, expires_at, idle_expiry_days, "
+                    + LinkState.IDLE_EXPIRES_AT_SQL + " AS idle_expires_at, " + LinkState.SQL + " AS state";
 
     /**
      * The hash leaves out the fragment, in version 1.0's rows too, so the fragment is read from the URL.
@@ -33,15 +36,17 @@ class LinkRepository {
             """;
 
     private final JdbcClient jdbc;
+    private final Duration gracePeriod;
 
-    LinkRepository(JdbcClient jdbc) {
+    LinkRepository(JdbcClient jdbc, ShortenerProperties properties) {
         this.jdbc = jdbc;
+        this.gracePeriod = properties.idleExpiry().gracePeriod();
     }
 
     Optional<Link> findByCode(String code, Instant now) {
         return jdbc.sql("SELECT " + COLUMNS + " FROM links WHERE code = :code")
                 .param("code", code)
-                .param("now", LinkState.at(now))
+                .params(LinkState.at(now, gracePeriod))
                 .query(LinkRepository::map)
                 .optional();
     }
@@ -50,7 +55,7 @@ class LinkRepository {
         return jdbc.sql("SELECT " + COLUMNS + " FROM links WHERE code = :code AND api_key_id = :owner")
                 .param("code", code)
                 .param("owner", ownerId)
-                .param("now", LinkState.at(now))
+                .params(LinkState.at(now, gracePeriod))
                 .query(LinkRepository::map)
                 .optional();
     }
@@ -60,18 +65,20 @@ class LinkRepository {
                 .param("owner", ownerId)
                 .param("hash", normalizedUrlHash)
                 .param("fragment", fragment)
-                .param("now", LinkState.at(now))
+                .params(LinkState.at(now, gracePeriod))
                 .query(LinkRepository::map)
                 .optional();
     }
 
     /** Inserts a link, or returns empty if its code is already taken. */
     Optional<Link> insert(long ownerId, String code, boolean customAlias, String url,
-            byte[] normalizedUrlHash, Instant now, Instant expiresAt) {
+            byte[] normalizedUrlHash, Instant now, Instant expiresAt, Integer idleExpiryDays) {
         return jdbc.sql("""
                         INSERT INTO links
-                            (code, api_key_id, url, normalized_url_hash, custom_alias, created_at, expires_at)
-                        VALUES (:code, :owner, :url, :hash, :alias, :now, CAST(:expires AS timestamptz))
+                            (code, api_key_id, url, normalized_url_hash, custom_alias, created_at, expires_at,
+                             idle_expiry_days)
+                        VALUES (:code, :owner, :url, :hash, :alias, :now, CAST(:expires AS timestamptz),
+                                CAST(:idleDays AS smallint))
                         ON CONFLICT (code) DO NOTHING
                         RETURNING\s""" + COLUMNS)
                 .param("code", code)
@@ -79,8 +86,9 @@ class LinkRepository {
                 .param("url", url)
                 .param("hash", normalizedUrlHash)
                 .param("alias", customAlias)
-                .param("now", LinkState.at(now))
+                .params(LinkState.at(now, gracePeriod))
                 .param("expires", utc(expiresAt))
+                .param("idleDays", idleExpiryDays)
                 .query(LinkRepository::map)
                 .optional();
     }
@@ -114,6 +122,7 @@ class LinkRepository {
     private static Link map(ResultSet rs, int row) throws SQLException {
         return new Link(rs.getLong("id"), rs.getString("code"), rs.getString("url"),
                 instant(rs, "created_at"), instant(rs, "expires_at"),
+                rs.getObject("idle_expiry_days", Integer.class), instant(rs, "idle_expires_at"),
                 LinkState.valueOf(rs.getString("state")));
     }
 

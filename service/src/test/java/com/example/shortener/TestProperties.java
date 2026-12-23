@@ -33,6 +33,7 @@ public final class TestProperties {
         Duration second = Duration.ofSeconds(1);
         return new ShortenerProperties("https://sho.rt/", salt, apiKeys, null,
                 Duration.ofHours(24), DataSize.ofKilobytes(16), trustedProxies,
+                new ShortenerProperties.IdleExpiry(Duration.ofMinutes(10)),
                 new ShortenerProperties.Create(second, 1), clicks, stats,
                 new ShortenerProperties.RateLimit(1, 1, 1),
                 new ShortenerProperties.Database("jdbc:postgresql://db/x", "user", "password", 1,

@@ -1,6 +1,7 @@
 package com.example.shortener.api;
 
 import com.example.shortener.links.CreateLinkCommand;
+import com.example.shortener.links.CreateLinkCommand.NumberValue;
 import com.example.shortener.links.CreateLinkCommand.Value;
 import io.swagger.v3.oas.annotations.media.Schema;
 import io.swagger.v3.oas.annotations.media.Schema.RequiredMode;
@@ -38,14 +39,26 @@ record CreateLinkRequest(
                 example = "2030-04-01T00:00:00Z",
                 description = """
                         When the link expires. It must be in the future and include a UTC offset. Absent or `null` \
-                        means the configured default expiry, or no expiry if there is no default.""")
-        String expiresAt) {
+                        means the configured default expiry, or no fixed expiry if there is no default.""")
+        String expiresAt,
+
+        @Schema(types = {"integer", "null"}, requiredMode = RequiredMode.NOT_REQUIRED, minimum = "1", maximum = "365",
+                example = "30",
+                description = """
+                        Makes the link expire when it has not been visited for this many periods of 24 hours. The \
+                        first period starts when the link is created, and each visit starts a new one. Absent or \
+                        `null` means that the link never expires through lack of use.
+
+                        If the link also has a fixed expiry, from `expiresAt` or the configured default, it expires \
+                        at whichever comes first.""")
+        Integer idleExpiryDays) {
 
     static CreateLinkCommand toCommand(JsonNode body, ServletServerHttpRequest request) {
         if (body == null || !body.isObject()) {
             throw new HttpMessageNotReadableException("The body is not a JSON object", request);
         }
-        return new CreateLinkCommand(value(body, "url"), value(body, "alias"), value(body, "expiresAt"));
+        return new CreateLinkCommand(value(body, "url"), value(body, "alias"), value(body, "expiresAt"),
+                number(body, "idleExpiryDays"));
     }
 
     private static Value value(JsonNode body, String field) {
@@ -54,5 +67,13 @@ record CreateLinkRequest(
             return Value.ABSENT;
         }
         return node.isString() ? new Value(node.stringValue(), false) : new Value(node.toString(), true);
+    }
+
+    private static NumberValue number(JsonNode body, String field) {
+        JsonNode node = body.get(field);
+        if (node == null || node.isNull()) {
+            return NumberValue.ABSENT;
+        }
+        return node.isNumber() ? new NumberValue(node.decimalValue(), false) : NumberValue.WRONG_TYPE;
     }
 }

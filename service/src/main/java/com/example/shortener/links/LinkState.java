@@ -1,8 +1,9 @@
 package com.example.shortener.links;
 
+import java.time.Duration;
 import java.time.Instant;
-import java.time.OffsetDateTime;
 import java.time.temporal.ChronoUnit;
+import java.util.Map;
 
 /**
  * Whether a link is active, expired or deleted. This is the only place that decides it: every query
@@ -14,20 +15,34 @@ import java.time.temporal.ChronoUnit;
 public enum LinkState {
     ACTIVE, EXPIRED, DELETED;
 
-    /**
-     * The name of a row's state at the time {@code :now}, which must be bound to {@link #at}. Deleted
-     * takes precedence over expired, and a link is already expired at the exact moment of its expiry.
-     */
-    static final String SQL = """
-            (CASE WHEN deleted_at IS NOT NULL THEN 'DELETED'
-                  WHEN expires_at <= :now THEN 'EXPIRED'
-                  ELSE 'ACTIVE' END)""";
+    /** Counts hours rather than days, whose length would depend on the session's time zone. */
+    private static final String IDLE_DEADLINE =
+            "COALESCE(last_visited_at, created_at) + idle_expiry_days * interval '24 hours'";
 
     /**
-     * The value of {@code :now}. The database keeps microseconds and the driver rounds to them, which
-     * could expire a link too early, so the rest is cut off here.
+     * The name of a row's state at the time that {@link #at} binds. Deleted takes precedence over
+     * expired, and a link is already expired at the exact moment of its expiry. Only idle expiry has a
+     * grace period. Without idle expiry its condition is null, and so never true.
      */
-    static OffsetDateTime at(Instant now) {
-        return LinkRepository.utc(now.truncatedTo(ChronoUnit.MICROS));
+    static final String SQL = "(CASE WHEN deleted_at IS NOT NULL THEN 'DELETED'"
+            + " WHEN expires_at <= :now THEN 'EXPIRED'"
+            + " WHEN " + IDLE_DEADLINE + " <= :nowLessGrace THEN 'EXPIRED'"
+            + " ELSE 'ACTIVE' END)";
+
+    /**
+     * When the link expires if it is not visited again, without the grace period. Null without idle
+     * expiry. LEAST ignores a missing expires_at.
+     */
+    static final String IDLE_EXPIRES_AT_SQL =
+            "(CASE WHEN idle_expiry_days IS NOT NULL THEN LEAST(expires_at, " + IDLE_DEADLINE + ") END)";
+
+    /**
+     * The parameters of {@link #SQL}. The database keeps microseconds and the driver rounds to them,
+     * which could expire a link too early, so the rest is cut off here.
+     */
+    static Map<String, Object> at(Instant now, Duration gracePeriod) {
+        return Map.of(
+                "now", LinkRepository.utc(now.truncatedTo(ChronoUnit.MICROS)),
+                "nowLessGrace", LinkRepository.utc(now.minus(gracePeriod).truncatedTo(ChronoUnit.MICROS)));
     }
 }

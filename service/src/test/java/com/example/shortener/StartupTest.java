@@ -20,12 +20,15 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.stream.Stream;
+import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.test.system.CapturedOutput;
 import org.springframework.boot.test.system.OutputCaptureExtension;
@@ -145,6 +148,63 @@ class StartupTest {
         try (ConfigurableApplicationContext app = start(settings)) {
             assertThat(call(app, OTHER, "/api/v1/links/1000", null).statusCode()).isEqualTo(200);
             assertThat(call(app, NEW, "/api/v1/links/1000", null).statusCode()).isEqualTo(404);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"", "0", "600", "59s", "-10m", "31d", "soon"})
+    @DisplayName("CR-18: startup fails on an invalid grace period and names the setting")
+    void rejectsGracePeriod(String value) {
+        Map<String, String> settings = settings("unused");
+        settings.put("SHORTENER_IDLE_EXPIRY_GRACE_PERIOD", value);
+        assertThatThrownBy(() -> start(settings)).satisfies(failure -> assertThat(
+                Stream.iterate(failure, Objects::nonNull, Throwable::getCause).map(Throwable::getMessage))
+                .anyMatch(message -> message.contains("idle-expiry.grace-period")));
+    }
+
+    @Test
+    @DisplayName("CR-37: V6 gives up on a busy table without changing anything, and succeeds at the next start")
+    void migrationDoesNotQueueBehindLongQueries() throws Exception {
+        createDatabase("busy");
+        Map<String, String> settings = settings("busy");
+        Flyway.configure()
+                .dataSource(settings.get("SHORTENER_DB_URL"), POSTGRES.getUsername(), POSTGRES.getPassword())
+                .target("5").load().migrate();
+        try (Connection query = DriverManager.getConnection(
+                settings.get("SHORTENER_DB_URL"), POSTGRES.getUsername(), POSTGRES.getPassword())) {
+            query.setAutoCommit(false);
+            query.createStatement().execute("SELECT count(*) FROM links");
+            assertThatThrownBy(() -> start(settings)).rootCause().hasMessageContaining("lock timeout");
+            assertThat(hasColumn(query, "idempotency_keys", "idle_expiry_days")).isFalse();
+        }
+        try (ConfigurableApplicationContext app = start(settings);
+                Connection connection = app.getBean(HikariDataSource.class).getConnection()) {
+            assertThat(hasColumn(connection, "links", "last_visited_at")).isTrue();
+        }
+    }
+
+    private static boolean hasColumn(Connection connection, String table, String column) throws Exception {
+        try (ResultSet columns = connection.getMetaData().getColumns(null, "public", table, column)) {
+            return columns.next();
+        }
+    }
+
+    @Test
+    @DisplayName("CR-31: a normal shutdown stores a visit that was just made")
+    void storesVisitsOnShutdown() throws Exception {
+        createDatabase("visits");
+        Map<String, String> settings = settings("visits");
+        settings.put("SHORTENER_API_KEYS", "web:" + OLD);
+        try (ConfigurableApplicationContext app = start(settings)) {
+            call(app, OLD, "/api/v1/links", "{\"url\": \"https://example.com/\", \"idleExpiryDays\": 1}");
+            assertThat(call(app, OLD, "/1000", null).statusCode()).isEqualTo(302);
+        }
+        try (Connection connection = DriverManager.getConnection(
+                settings.get("SHORTENER_DB_URL"), POSTGRES.getUsername(), POSTGRES.getPassword());
+                ResultSet links = connection.createStatement().executeQuery(
+                        "SELECT last_visited_at > created_at FROM links")) {
+            links.next();
+            assertThat(links.getBoolean(1)).isTrue();
         }
     }
 
