@@ -17,7 +17,6 @@ import io.swagger.v3.oas.annotations.responses.ApiResponse;
 import io.swagger.v3.oas.annotations.security.SecurityRequirement;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.servlet.http.HttpServletRequest;
-import java.time.Clock;
 import java.util.List;
 import java.util.regex.Pattern;
 import org.springframework.http.ResponseEntity;
@@ -45,13 +44,11 @@ class LinkController {
 
     private final LinkService links;
     private final JsonMapper json;
-    private final Clock clock;
     private final String publicBaseUrl;
 
-    LinkController(LinkService links, JsonMapper json, Clock clock, ShortenerProperties properties) {
+    LinkController(LinkService links, JsonMapper json, ShortenerProperties properties) {
         this.links = links;
         this.json = json;
-        this.clock = clock;
         this.publicBaseUrl = properties.publicBaseUrl();
     }
 
@@ -127,7 +124,7 @@ class LinkController {
     LinkDetailsResponse get(
             @Parameter(hidden = true) @AuthenticationPrincipal Owner owner,
             @CodeParameter @PathVariable String code) {
-        return LinkDetailsResponse.of(links.get(owner, code), publicBaseUrl, clock.instant());
+        return LinkDetailsResponse.of(links.get(owner, code), publicBaseUrl);
     }
 
     @DeleteMapping("/{code}")

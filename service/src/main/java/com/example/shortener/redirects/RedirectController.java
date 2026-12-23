@@ -5,6 +5,7 @@ import com.example.shortener.api.OpenApiConfig;
 import com.example.shortener.links.Link;
 import com.example.shortener.links.LinkException;
 import com.example.shortener.links.LinkService;
+import com.example.shortener.links.LinkState;
 import com.example.shortener.security.ClientIpResolver;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
@@ -86,13 +87,13 @@ class RedirectController {
     @ApiResponse(responseCode = "503", ref = OpenApiConfig.RESPONSES + "ServiceUnavailable")
     ResponseEntity<Void> follow(@CodeParameter @PathVariable String code,
             @Parameter(hidden = true) HttpServletRequest request) {
-        Link link = links.findForRedirect(code).orElse(null);
+        Instant now = clock.instant();
+        Link link = links.findForRedirect(code, now).orElse(null);
         if (link == null) {
             notFound.increment();
             throw new LinkException(LinkException.Reason.NOT_FOUND);
         }
-        Instant now = clock.instant();
-        if (link.status(now) != Link.Status.ACTIVE) {
+        if (link.state() != LinkState.ACTIVE) {
             gone.increment();
             throw new LinkException(LinkException.Reason.GONE);
         }
