@@ -7,20 +7,23 @@ analytics. It runs on Java 25, Spring Boot 4 and PostgreSQL 17.
   expire at a fixed time, after a period without visits, or never.
 - **Redirects:** anyone can follow `GET /{code}`, which answers with a 302 to the long URL.
 - **Statistics:** the owner of a link can read its clicks per day, unique visitors and top referrers.
+- **Blocking:** an operator of the service can stop a link, or everything an API key creates, and undo it.
 
-To run it in production, read [operations.md](operations.md) too. If you are coming from version 1.0,
-see the [changelog](CHANGELOG.md) and [how to upgrade](operations.md#upgrading-from-10-to-11).
+To run it in production, read [operations.md](operations.md) too. If you are coming from version 1.1,
+see the [changelog](CHANGELOG.md) and [how to upgrade](operations.md#upgrading-from-11-to-12).
 
 **Contents:** [Quick start](#quick-start) · [Running without Compose](#running-without-compose) ·
-[Tests](#tests) · [Configuration](#configuration) · [API keys](#api-keys) · [API](#api) ·
+[Tests](#tests) · [Configuration](#configuration) · [API keys](#api-keys) ·
+[Operator keys](#operator-keys) · [API](#api) · [Operator API](#operator-api) ·
 [Click analytics](#click-analytics)
 
 ## Quick start
 
-You need Docker with Compose, and port 8080 free. Run this from the repository root, where
-`compose.yaml` is:
+You need Docker with Compose, and port 8080 free. Run this from the repository root. `compose.yaml` is in
+the `service/` folder, and every `docker compose` command must run there:
 
 ```sh
+cd service
 docker compose up --build
 ```
 
@@ -46,7 +49,7 @@ On an empty database the first generated code is `1000`.
 ## Running without Compose
 
 You need JDK 25, Maven and a PostgreSQL 17 database. The database user must be allowed to create
-tables, because the service applies its own migrations.
+tables, because the service applies its own migrations. Run this in the `service/` folder:
 
 ```sh
 export SHORTENER_PUBLIC_BASE_URL=http://localhost:8080
@@ -55,14 +58,17 @@ export SHORTENER_DB_USERNAME=shortener
 export SHORTENER_DB_PASSWORD='<password>'
 export SHORTENER_VISITOR_HASH_SALT="$(openssl rand -hex 32)"   # keep this value, see below
 export SHORTENER_API_KEYS="web:$(openssl rand -hex 32)"
+export SHORTENER_OPERATOR_KEYS="alex:$(openssl rand -hex 32)"  # optional, for blocking links
 
 mvn package -DskipTests
-java -jar target/url-shortener-1.1.0.jar
+java -jar target/url-shortener-1.2.0.jar
 ```
 
 The database must be reachable at startup, or the process exits.
 
 ## Tests
+
+Run these in the `service/` folder:
 
 ```sh
 mvn verify        # needs Docker, for Testcontainers
@@ -74,8 +80,8 @@ mvn test -Pload   # latency tests with one million links and one million clicks
 Settings come from environment variables. An invalid value stops the service at startup, with a
 message that names the setting. Secrets are not printed.
 
-`compose.yaml` sets only the required variables and `SHORTENER_API_KEYS`. To change anything else
-there, add the variable under `services.shortener.environment`; variables in your shell are not
+`compose.yaml` sets only the required variables, `SHORTENER_API_KEYS` and `SHORTENER_OPERATOR_KEYS`. To
+change anything else there, add the variable under `services.shortener.environment`; variables in your shell are not
 passed through.
 
 **Formats.** Durations take a unit, such as `500ms`, `5s`, `24h` or `90d`. A bare number means
@@ -96,6 +102,8 @@ milliseconds. Sizes also take a unit, such as `16KB`; a bare number means bytes.
 | Environment variable | Property | Default | Meaning |
 |---|---|---|---|
 | `SHORTENER_API_KEYS` | `shortener.api-keys` | empty | Comma-separated `name:key` entries. See [API keys](#api-keys) |
+| `SHORTENER_OPERATOR_KEYS` | `shortener.operator.keys` | empty | Comma-separated `name:key` entries that may block and unblock. Empty means that nobody can. See [Operator keys](#operator-keys) |
+| `SHORTENER_OPERATOR_UNBLOCK_TIMEOUT` | `shortener.operator.unblock-timeout` | `60s` | Time limit for unblocking an API key. If it is exceeded, the key stays blocked. At least `1s`. See [when to raise it](operations.md#unblocking-a-key-fails-or-takes-long) |
 | `SHORTENER_DEFAULT_LINK_EXPIRY` | `shortener.default-link-expiry` | empty | Fixed expiry for new links that do not specify `expiresAt`, including links with idle expiry. Empty means no fixed expiry |
 | `SHORTENER_IDLE_EXPIRY_GRACE_PERIOD` | `shortener.idle-expiry.grace-period` | `10m` | How long a link with [idle expiry](#idle-expiry) still works after its idle deadline. From `1m` to `30d`. Use the same value on every instance. See [how to choose it](operations.md#choosing-the-grace-period) |
 | `SHORTENER_IDEMPOTENCY_RETENTION` | `shortener.idempotency-retention` | `24h` | How long an `Idempotency-Key` is remembered |
@@ -141,7 +149,7 @@ Each limit is per instance and also the size of the burst that a client may send
 | `SERVER_PORT` | `server.port` | `8080` | HTTP port. In Compose, change the port mapping too |
 | `SHORTENER_HTTP_CONNECTION_TIMEOUT` | `server.tomcat.connection-timeout` | `10s` | Closes connections that are slow to send a request |
 
-The create, statistics, connect, socket and query timeouts use whole seconds, so fractions are
+The create, statistics, unblock, connect, socket and query timeouts use whole seconds, so fractions are
 dropped.
 
 `application.yaml` also fixes some framework settings. The most relevant: graceful shutdown waits up
@@ -168,7 +176,7 @@ At startup, the service makes the database match the list:
 |---|---|
 | New name | The key is added |
 | New key for an existing name | The old key stops working at once. The name keeps its links |
-| Name removed | Its key is revoked. Its links **keep redirecting**, but nobody can manage them |
+| Name removed | Its key is revoked. Its links **keep redirecting**, but no API client can manage them. To stop the links too, an operator must [block the key](#operator-api) |
 | Removed name added again | It works again, with its old links |
 | List empty | **Nothing changes**, and a warning is logged. You cannot revoke the last key this way, only replace it |
 
@@ -177,6 +185,30 @@ share the database, so the first one to start with a new list changes the keys f
 
 A link belongs to the name that created it. To every other key it looks like a link that does not
 exist (404).
+
+None of these changes removes a block. A blocked name stays blocked when its key is replaced, revoked or
+added again.
+
+## Operator keys
+
+Operator keys authorize blocking, unblocking and looking up blocks, and nothing else. They are configured
+like API keys, in a separate list, and take effect at restart:
+
+```sh
+SHORTENER_OPERATOR_KEYS="alex:$(openssl rand -hex 32),sam:$(openssl rand -hex 32)"
+```
+
+Names and keys follow the same rules as [API keys](#api-keys). Operators send the key in the
+`X-Operator-Key` header. The differences:
+
+- **Give each operator their own key.** Its name is stored with every action, and is the only record of who
+  acted.
+- **An operator key is not an API key.** Neither works in place of the other. The service does not start if
+  an operator key is also an API key, whether configured or still in the database, even a revoked one.
+- **Each instance uses its own list,** kept in memory only as hashes and never in the database. A new or
+  withdrawn key therefore takes effect on each instance when that instance restarts.
+- **An empty list withdraws every operator key.** The service then runs as usual, answers every operator
+  request with 401, and logs a warning at startup.
 
 ## API
 
@@ -187,6 +219,8 @@ exist (404).
 | [`GET /api/v1/links/{code}/stats`](#get-a-links-statistics) | Read click statistics | Yes |
 | [`DELETE /api/v1/links/{code}`](#delete-a-link) | Delete a link | Yes |
 | [`GET /{code}`](#follow-a-link) | Redirect a visitor | No |
+
+Operators have six more operations, which need an operator key instead. See [Operator API](#operator-api).
 
 The running service publishes its OpenAPI document at `/v3/api-docs`, without authentication.
 
@@ -229,18 +263,19 @@ Content-Type: application/json
 
 **Without an alias**, the service generates a code. If the same API key already has an active link
 with a generated code for the same URL, it returns that link with **200** instead. That link keeps its
-own expiry settings, whatever the new request asks for.
+own expiry settings, whatever the new request asks for. A [blocked link](#blocked-links) is returned in the
+same way, and stays blocked.
 
 The comparison ignores the case of the scheme and host, and a default port. Everything else counts,
 including the fragment: `/guide#install`, `/guide#usage`, `/guide#` and `/guide` get four different links.
 
 **With an alias**, there is no such check. If the code was ever used, by any key, the result is 409
-`alias-taken`. Codes of expired and deleted links are never released.
+`alias-taken`. Codes of expired, blocked and deleted links are never released.
 
 **Safe retries.** Send an `Idempotency-Key` of 1 to 255 printable ASCII characters:
 
 - The same key with the same `url`, `alias`, `expiresAt` and `idleExpiryDays` returns the original
-  status and body, even if the link has since expired or been deleted.
+  status and body, even if the link has since expired or been blocked or deleted.
 - The same key with different values gives 422 `idempotency-key-reused`.
 - If the first request is still running, the result is 409 `idempotency-in-progress`. Retry shortly.
 - Only successful creates are remembered, so after an error you can correct the body and reuse the key.
@@ -302,6 +337,9 @@ follows the link on 1 February at 12:00 UTC, `GET /api/v1/links/1001` then shows
 - **Delay:** a visit normally shows in `idleExpiresAt` after about a second.
 - **Once expired**, the link answers 410 like any other expired link, and later visits do not revive it.
   Its code stays taken, and its details and statistics stay readable.
+- **While an operator blocks the link**, it does not expire through lack of use. `idleExpiresAt` keeps
+  showing the deadline from before the block, which can pass. When the block is removed, a full new period
+  starts. See [Blocked links](#blocked-links).
 
 The setting cannot be changed after the link is created. Links without it do not have the fields
 `idleExpiryDays` and `idleExpiresAt` in any response. An invalid value gives a 400 `validation-error`
@@ -309,6 +347,80 @@ with the message `must be a whole number from 1 to 365`.
 
 In rare cases a link in use can expire early, for example after a long database problem. See
 [operations.md](operations.md#how-links-in-use-can-expire-early).
+
+### Blocked links
+
+An operator of the service can block a link that you own, or everything your API key has created and will
+create. Nothing notifies you. You see it in the `status` of the link's details, which has the value
+`blocked` since version 1.2:
+
+```sh
+curl -i localhost:8080/api/v1/links/1002 -H "X-API-Key: $KEY"
+```
+
+```
+HTTP/1.1 200
+Content-Type: application/json
+
+{
+  "code": "1002",
+  "shortUrl": "http://localhost:8080/1002",
+  "url": "https://example.com/offers",
+  "createdAt": "2030-01-15T09:30:00.123456Z",
+  "expiresAt": null,
+  "status": "blocked"
+}
+```
+
+> If your client only knows `active`, `expired` and `deleted`, make it accept `blocked` before the service
+> is upgraded to 1.2.
+
+Visitors get the same 410 as for an expired or deleted link, without a hint that it is blocked:
+
+```sh
+curl -i localhost:8080/1002
+```
+
+```
+HTTP/1.1 410
+Content-Type: application/problem+json
+
+{
+  "type": "urn:shortener:problem:link-gone",
+  "title": "Link no longer available",
+  "status": 410,
+  "detail": "This link has expired or was deleted.",
+  "instance": "/1002"
+}
+```
+
+- **What still works:** you can read the link's details and statistics, and delete it. The API does not tell
+  you why it is blocked, by whom, or whether the block is on the link or on your key. Ask the operator.
+- **Shortening the URL again** without an alias returns the blocked link with 200. The response has no
+  `status`, so it looks like that of any existing link:
+
+  ```sh
+  curl -i localhost:8080/api/v1/links -H "X-API-Key: $KEY" -H 'Content-Type: application/json' \
+    -d '{"url": "https://example.com/offers"}'
+  ```
+
+  ```
+  HTTP/1.1 200
+  Content-Type: application/json
+
+  {
+    "code": "1002",
+    "shortUrl": "http://localhost:8080/1002",
+    "url": "https://example.com/offers",
+    "createdAt": "2030-01-15T09:30:00.123456Z",
+    "expiresAt": null
+  }
+  ```
+
+- **If your API key is blocked**, it still authenticates and creates links with the usual 201, but they do
+  not redirect. Again, only the details show it. If all your new links answer 410, check one's `status`.
+- **When the last block is removed**, the link redirects again, unless you deleted it, its `expiresAt` has
+  passed, or it had already expired when it was blocked. `expiresAt` keeps running during a block.
 
 ### Get a link's details
 
@@ -330,8 +442,8 @@ Content-Type: application/json
 }
 ```
 
-`status` is `active`, `expired` or `deleted`. A deleted link is always `deleted`, even after its expiry.
-A link with [idle expiry](#idle-expiry) also shows `idleExpiryDays` and `idleExpiresAt`.
+`status` is `active`, `expired`, `deleted` or [`blocked`](#blocked-links). If several apply, `deleted` comes
+first, then `blocked`, then `expired`. A link with [idle expiry](#idle-expiry) also shows `idleExpiryDays` and `idleExpiresAt`.
 
 A code that does not exist, or that belongs to another key, gives 404. The same applies to statistics
 and deletion:
@@ -392,7 +504,7 @@ Content-Type: application/json
 | Only `from` | From `from` to today |
 
 `topReferrers` has at most 10 hosts. `directClicks` counts clicks without a usable referrer.
-Statistics stay available after a link expires or is deleted.
+Statistics stay available after a link expires or is blocked or deleted.
 
 An invalid period gives 400. It is checked before the link is looked up, so the result is the same
 whether or not the code exists:
@@ -444,7 +556,7 @@ Location: https://example.com/articles/42?ref=newsletter
 Cache-Control: no-store
 ```
 
-An unknown code gives 404, and an expired or deleted link gives 410. `HEAD` gives the same status and
+An unknown code gives 404, and an expired, blocked or deleted link gives 410. `HEAD` gives the same status and
 headers as `GET` but records no click and is not a visit for [idle expiry](#idle-expiry).
 
 ### Errors
@@ -480,29 +592,152 @@ Only `validation-error` has `errors`. Clients should act on `type`, because the 
 |---|---|---|
 | 400 | `validation-error` | A field, date or `Idempotency-Key` is invalid |
 | 400 | `malformed-request` | The body is not a JSON object, or the HTTP request or its path is invalid |
-| 401 | `unauthorized` | The API key is missing, unknown or revoked |
+| 401 | `unauthorized` | The API key is missing, unknown or revoked. In the operator API, the operator key is missing or unknown |
 | 404 | `link-not-found` | No such link, or it belongs to another key |
+| 404 | `key-not-found` | Operator API only: no API key has this name |
 | 404 | `not-found` | No such path |
 | 405 | `method-not-allowed` | See the `Allow` header |
 | 406 | `not-acceptable` | `Accept` rules out `application/json` |
 | 409 | `alias-taken` | Choose another alias |
 | 409 | `idempotency-in-progress` | Retry shortly with the same key and body |
-| 410 | `link-gone` | The link has expired or was deleted |
+| 410 | `link-gone` | The link has expired, was deleted or is blocked |
 | 413 | `content-too-large` | The body exceeds the limit |
 | 415 | `unsupported-media-type` | Send `Content-Type: application/json` |
 | 422 | `idempotency-key-reused` | Use a new `Idempotency-Key` |
 | 429 | `rate-limited` | Wait for the seconds in `Retry-After` |
 | 500 | `internal-error` | Unexpected. Report the `X-Request-Id` |
-| 503 | `service-unavailable` | The database is unavailable or slow, or too many creates or statistics requests are running. Wait for the seconds in `Retry-After`, always 5 |
+| 503 | `service-unavailable` | The database is unavailable or slow, too many creates or statistics requests are running, or another operator action holds the same link or key. Wait for the seconds in `Retry-After`, always 5 |
 
 **Codes that cannot exist.** A value that does not have the shape of a code gets 404, like an unknown
 code. The exception is a path that the service rejects as unsafe before it looks at the code, which gets
 400 `malformed-request`. That includes any path with an encoded slash (`/a%2Fb`), backslash (`%5C`),
-full stop (`%2E`) or null character (`%00`). Under `/api/v1` this happens before the API key is checked.
+full stop (`%2E`) or null character (`%00`). Under `/api/v1` this happens before the API key or operator key is checked.
 
 **What counts towards the rate limits.** All of a key's management requests share one limit, and
 failed ones count too. The limit per client IP covers every public path except those under
-`/actuator/` and `/v3/`, so 404s and 410s count. Requests with an invalid API key are not limited.
+`/actuator/` and `/v3/`, so 404s and 410s count. Requests with an invalid API key are not limited, and neither is the operator API.
+
+## Operator API
+
+For people who run the service, not for API clients. The [runbook](operations.md#a-harmful-link-is-reported)
+says when and how to use it. Every operation needs an [operator key](#operator-keys) in `X-Operator-Key`.
+
+| Operation | Purpose | Input |
+|---|---|---|
+| `GET /api/v1/operator/links` | Look up a link's blocks | `?code=` |
+| `POST /api/v1/operator/links/block` | Block a link | `code`, `reason` |
+| `POST /api/v1/operator/links/unblock` | Remove the block on a link | `code`, `reason` |
+| `GET /api/v1/operator/keys` | Look up an API key's block | `?name=` |
+| `POST /api/v1/operator/keys/block` | Block everything an API key has created and will create | `name`, `reason` |
+| `POST /api/v1/operator/keys/unblock` | Remove the block on an API key | `name`, `reason` |
+
+- `code` is the last part of the short URL. The link can belong to any key and have any status.
+- `name` is the API key's configured name, **never the key itself**. It can be a revoked key.
+- `reason` is required: 1 to 500 characters, not blank and without null characters. It is kept forever and
+  other operators can read it, so leave out personal data.
+
+**Block a link:**
+
+```sh
+OPERATOR_KEY=local-development-only-operator-key-0123456789
+
+curl -i localhost:8080/api/v1/operator/links/block \
+  -H "X-Operator-Key: $OPERATOR_KEY" -H 'Content-Type: application/json' \
+  -d '{"code": "1002", "reason": "Phishing page, report 4711"}'
+```
+
+```
+HTTP/1.1 200
+Content-Type: application/json
+
+{
+  "code": "1002",
+  "keyName": "dev",
+  "status": "blocked",
+  "linkBlocked": true,
+  "keyBlocked": false,
+  "records": [
+    {
+      "action": "block",
+      "operator": "dev-operator",
+      "reason": "Phishing page, report 4711",
+      "recordedAt": "2030-02-01T14:05:00.123456Z",
+      "changed": true
+    }
+  ]
+}
+```
+
+A 200 confirms the block: it is recorded and in force on every instance that runs 1.2. Only a redirect that
+was already in progress can still succeed. The look-up and unblock operations return the same fields:
+
+| Field | Meaning |
+|---|---|
+| `keyName` | The API key that owns the link |
+| `status` | What the owner sees. A deleted link shows `deleted` even if it is blocked too |
+| `linkBlocked`, `keyBlocked` | Whether the link itself has a block, and whether its key has one. Either stops the link, and each is removed separately |
+| `records` | Every block and unblock of this link, newest first. Those of its key are only shown when you look up the key |
+| `changed` | `false` if the action changed nothing, because the target was already blocked or not blocked |
+
+Repeating an action is harmless: it succeeds and adds a record with `changed` set to `false`.
+
+**Block an API key:**
+
+```sh
+curl -i localhost:8080/api/v1/operator/keys/block \
+  -H "X-Operator-Key: $OPERATOR_KEY" -H 'Content-Type: application/json' \
+  -d '{"name": "dev", "reason": "Used for phishing, report 4712"}'
+```
+
+```
+HTTP/1.1 200
+Content-Type: application/json
+
+{
+  "name": "dev",
+  "blocked": true,
+  "records": [
+    {
+      "action": "block",
+      "operator": "dev-operator",
+      "reason": "Used for phishing, report 4712",
+      "recordedAt": "2030-02-01T14:10:00.123456Z",
+      "changed": true
+    }
+  ]
+}
+```
+
+To undo the examples, send the same bodies to `links/unblock` and `keys/unblock`, with a new reason.
+Unblocking a key can take up to `SHORTENER_OPERATOR_UNBLOCK_TIMEOUT`, so give your client a longer timeout.
+
+**Errors.** Without a valid operator key, every request gets 401, whether or not the link or key exists. An
+unknown code gives 404 `link-not-found`, and an unknown name 404 `key-not-found`. A missing reason gives 400.
+None of these changes or records anything:
+
+```sh
+curl -i localhost:8080/api/v1/operator/links/block \
+  -H "X-Operator-Key: $OPERATOR_KEY" -H 'Content-Type: application/json' -d '{"code": "1002"}'
+```
+
+```
+HTTP/1.1 400
+Content-Type: application/problem+json
+
+{
+  "type": "urn:shortener:problem:validation-error",
+  "title": "Validation failed",
+  "status": 400,
+  "detail": "One or more values are invalid.",
+  "instance": "/api/v1/operator/links/block",
+  "errors": [
+    {"field": "reason", "message": "is required"}
+  ]
+}
+```
+
+A 503 means that the action is **not confirmed**, although in rare cases it took effect. Look the target up,
+or repeat the action.
 
 ## Click analytics
 

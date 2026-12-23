@@ -1,5 +1,119 @@
 # Changelog
 
+## 1.2.0
+
+This version lets operators of the service stop harmful links, and undo it. Until an operator blocks something,
+links behave as in 1.1. To upgrade, read
+[Upgrading from 1.1 to 1.2](operations.md#upgrading-from-11-to-12) first.
+
+### What you will notice
+
+**API clients**
+
+- An operator can block a link that you own, or everything your API key creates. The link's details then show the
+  new `status` value **`blocked`**. If your client accepts only `active`, `expired` and `deleted`, change it
+  before the upgrade.
+- A 410 can now also mean that a link is blocked. The response itself is unchanged and does not say so.
+- Creating a link for a URL whose link is blocked returns that link with 200, although it does not redirect. A
+  blocked key's new links do not redirect either. The create response shows neither; the link's details do.
+- You need to send nothing new, and nothing else changes in the existing operations. The new problem type
+  `key-not-found` is only used by the operator API.
+- Paths under `/api/v1/operator` now need an operator key. With an API key they give 401 instead of 404.
+
+**Visitors** get the same 410 for a blocked link as for an expired or deleted one.
+
+**Operators**
+
+- There is a new [operator API](README.md#operator-api) and a [runbook](operations.md#a-harmful-link-is-reported)
+  for reported links. Blocking no longer needs access to the database.
+- Nobody can block anything until you configure `SHORTENER_OPERATOR_KEYS`. Restrict `/api/v1/operator` at the
+  proxy.
+- One migration runs at the first start. Requests can pause for a few seconds if the database is busy.
+- **1.1 ignores blocks.** Do not rely on one until every instance runs 1.2, and stop blocked links
+  [before you roll back](operations.md#rolling-back-to-11).
+- After a restore from a backup, repeat the blocks made since. They are in the logs.
+
+### Added
+
+- **Blocking and unblocking** of one link by its code, or of everything an API key has created and will create, by
+  the key's name.
+  - A block applies on all 1.2 instances as soon as it is confirmed, without a restart.
+  - Link blocks and key blocks are independent. A key block stays when the key is replaced or revoked.
+  - After the last block is removed, a link redirects again, unless it was deleted, its `expiresAt` has passed or it
+    had already expired when it was blocked. A link with idle expiry gets a full new idle period.
+- **Records.** Each action needs a reason, and is kept with its time and the operator key's name. Operators see
+  the records when they look up a link or key.
+- **Operator keys**, separate from API keys. The setting is `SHORTENER_OPERATOR_KEYS`, empty by default. The
+  service does not start if one of them is also an API key.
+- The setting `SHORTENER_OPERATOR_UNBLOCK_TIMEOUT` (default `60s`) limits how long unblocking an API key may take.
+- The log lines `Block confirmed` and `Unblock confirmed`. There are no new metrics; blocked links count as `gone`.
+- Migration V7 adds `blocked_at` to `links` and `api_keys`, and the table `block_records`. It gives up if it has to
+  wait more than 2 seconds for either table, and runs again when you start the service again.
+
+### Fixed
+
+- **Documentation:** `compose.yaml` is in the `service/` folder, not in the repository's root. The Maven commands
+  must run there too.
+
+### What it does not protect against
+
+These are deliberate limits:
+
+- **Harmful links that nobody has reported.** The service does not check destinations or compare them with lists of
+  known bad sites. A link works until an operator blocks it.
+- **The same site under another link.** A block covers a link or an API key, not a URL or a site. Another key can
+  shorten the same URL again. After a link block, so can the same key, with an alias or a slightly different URL,
+  or without either once the blocked link is deleted or its `expiresAt` has passed. Blocking the key stops all of
+  that key's links, but not those of a new key name given to the same client.
+- **Requests in progress.** A redirect that was already being answered when a block is confirmed can still succeed.
+- **Curious visitors and guessed codes.** Links are still public, and visitors are not shown where a link leads
+  before they follow it.
+- **Misuse by an operator.** One operator key can block or unblock anything, without a second approval or a rate
+  limit. Records show which key was used, not who used it.
+- **Surprised owners.** The service does not notify them, and the API does not tell them the reason.
+
+### Statements in the documents that no longer hold
+
+`requirements.md` and `architecture.md` still describe 1.0. These tables list what 1.2 replaces, in addition to
+[the list for 1.1](#statements-in-the-10-documents-that-no-longer-hold) below. Where both have an entry, the one
+here is the current one for blocked links.
+
+#### requirements.md
+
+| Statement | In the document | In 1.2 |
+|---|---|---|
+| Terms, "Active link" | A link that is neither deleted nor expired | It must also not be blocked, itself or through its key |
+| FR-10 | A create without an alias returns the key's active link for the same URL | It also returns a blocked link that would be active without the block |
+| FR-11 | An expired link is never a duplicate | A blocked link whose idle deadline passed **during** the block is one. A link that had expired before the block, or whose `expiresAt` has passed, is not |
+| FR-28, FR-29 | 410 is for expired and deleted links | Also for blocked links, with the same response |
+| FR-32 | The details show whether a link is active, expired or deleted | Or blocked. The order of precedence is deleted, blocked, expired |
+| FR-50 | Every `/api/v1` endpoint requires an API key in `X-API-Key` | Those under `/api/v1/operator` require an operator key in `X-Operator-Key` instead, and do not accept an API key |
+| Constraints, "API" | The contract may add fields, headers or error responses to the five requested operations | It also has six new operations, and a new value for `status` |
+| Out of scope, "Operations beyond the five requested" | Not included | Blocking, unblocking and looking up blocks are included, for operators only. Listing, editing and restoring links are still not |
+
+#### architecture.md
+
+| Section | In the document | In 1.2 |
+|---|---|---|
+| Introduction | An instance holds only rate-limit buckets and unwritten clicks in memory | Also the hashes of the operator keys, which are not in the database |
+| Introduction, diagram | Requests pass the rate limit or API key check | Operator requests pass an operator key check instead, and no rate limit |
+| Components, table | Main types of `api`, `links` and `security` | `api` also has `OperatorController`, `links` has `BlockService` and `BlockRepository`, and `security` has `OperatorKeys` and `OperatorKeyFilter` |
+| API keys | Short or repeated keys stop startup | So does an operator key that is also an API key, even if `SHORTENER_API_KEYS` is empty. `ApiKeyProvisioner` checks this |
+| Security filter chains | `/api/v1/**` requires an API key, and everything else is public | A separate chain comes first and requires an operator key for `/api/v1/operator/**` |
+| Default configuration | Settings and defaults | Also the operator keys (none) and the time limit for unblocking a key (60 s) |
+| Observability, Logs | Log codes and destination hosts only | Block and unblock lines also have the operator key's name. The reason is never logged |
+| Migrations | V1 to V4 | Also V7 (blocks), after V5 and V6 from 1.1 |
+| Data model | Tables `api_keys` and `links` | Both have a new nullable column `blocked_at` (`timestamptz`), which is set while a block is in force. In `links`, `last_visited_at` from 1.1 is also set when a block is removed |
+| Data model | Four tables | Also `block_records`, with one row for each successful action: `id`, `link_id` or `api_key_id`, `action`, `operator_name`, `reason`, `recorded_at` and `changed`. Rows are never changed or deleted |
+| Create, step 8.2 | Looks for an active link | Looks for one that is active or would be without its blocks |
+| Redirect, step 3 | Reads only the link | The same query also reads whether the link's key is blocked |
+| Redirect, step 4 | Deleted or expired gives 410 | So does blocked |
+| Details and delete | The status is `deleted`, `expired` or `active`, in that order | `deleted`, `blocked`, `expired` or `active`, in that order |
+| Trade-offs, "No redirect cache" | One indexed read per redirect, so that deletion takes effect at once | Usually also a primary-key read of `api_keys` in the same query. Blocks rely on there being no cache as well |
+| Failure modes, "The database is down" | Management requests get 503 rather than 401, because authentication needs the database | Operator keys are checked in memory, so an invalid one still gets 401 and a valid one gets 503 |
+| Failure modes, "A client retries a create" | Without an `Idempotency-Key` or alias, the client gets the existing active link | Or the existing blocked link |
+| Scaling, "Within one region" | Replicas and caches for redirects would delay the effect of deletion | They would delay blocks too, so a confirmed block would no longer be in force at once |
+
 ## 1.1.0
 
 This version fixes short links that led to the wrong section of a page, and adds links that expire when
